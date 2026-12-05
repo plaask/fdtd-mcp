@@ -223,7 +223,7 @@ class FakeFDTD(object):
         obj.props['name'] = name
         obj.props['enabled'] = True
         self._apply_defaults(obj)
-        self._objects[name] = obj
+        self._add_object(name, obj)
         self._selected = name
         return name
 
@@ -235,6 +235,14 @@ class FakeFDTD(object):
             p['material'] = 'Au (Gold) - Johnson and Christy'
             p['index'] = 1.5
             p['mesh order'] = 2
+        if t == 'Mesh':
+            # v202 Mesh objects carry per-axis mesh overrides and steps.
+            p['dx'] = 1.5e-9
+            p['dy'] = 1.5e-9
+            p['dz'] = 1.5e-9
+            p['override x mesh'] = 0
+            p['override y mesh'] = 0
+            p['override z mesh'] = 0
         if t != 'FDTD':
             p['x'] = 0.0
             p['y'] = 0.0
@@ -274,22 +282,94 @@ class FakeFDTD(object):
             p['setup script'] = ''
             p['analysis script'] = ''
 
+    # ---- object store ------------------------------------------------------
+    #
+    # v202 fidelity: a NAME IS NOT A UNIQUE KEY. Two objects can share one, and
+    # the engine then addresses them as (name, index) — index 1..n in tree
+    # order. The old fake stored `name -> obj` in a plain dict, so a duplicate
+    # could not even be represented and every duplicate-name bug stayed
+    # invisible to the test suite. Objects are therefore kept per name as an
+    # insertion-ordered list.
+
+    def _add_object(self, name, obj):
+        self._objects.setdefault(name, []).append(obj)
+        return obj
+
+    def _named(self, name):
+        """All objects with this name, in tree order (empty list if none)."""
+        return self._objects.get(name) or []
+
+    def _first(self, name):
+        objs = self._named(name)
+        if not objs:
+            raise KeyError('Object not found: %s' % name)
+        return objs[0]
+
+    def _named_number(self, name):
+        return len(self._named(name))
+
+    def _drop_object(self, name, index=None):
+        """Delete the index-th object with this name, or all of them."""
+        objs = self._named(name)
+        if not objs:
+            raise KeyError('Object not found: %s' % name)
+        if index is None:
+            del self._objects[name]
+            return len(objs)
+        if not (1 <= index <= len(objs)):
+            raise IndexError('index %d out of range for "%s"' % (index, name))
+        objs.pop(index - 1)
+        if not objs:
+            self._objects.pop(name, None)
+        return 1
+
+    def _rename_object(self, name, newname, index=None):
+        """Rename the index-th object with this name (all when index is None)."""
+        objs = list(self._named(name))
+        if not objs:
+            raise KeyError('Object not found: %s' % name)
+        targets = objs if index is None else [objs[index - 1]]
+        for obj in targets:
+            # Remove THIS one from the old key without touching its namesakes.
+            pos = self._named(name).index(obj) + 1
+            tmp = self._objects.get(name)
+            if tmp is not None:
+                tmp.pop(pos - 1)
+                if not tmp:
+                    self._objects.pop(name, None)
+            obj.props['name'] = newname
+            self._add_object(newname, obj)
+
     # ---- resolution --------------------------------------------------------
 
-    def _resolve(self, name):
+    def _resolve(self, name, index=None):
         if name == '::model':
             return self._model
         short = name
         if name.startswith('::model'):
             short = name[len('::model'):].lstrip(':')
-        obj = self._objects.get(short)
-        if obj is None:
+        objs = self._named(short)
+        if not objs:
             raise KeyError('Object not found: %s' % name)
-        return obj
+        if index is None:
+            return objs[0]
+        if not (1 <= index <= len(objs)):
+            raise IndexError('In getnamed, the index %d is out of range for '
+                             '"%s"' % (index, short))
+        return objs[index - 1]
 
-    def _selected_object(self):
+    def _selected_objects(self):
+        """Objects the current selection resolves to (all same-named ones)."""
         if not self._selected:
             raise KeyError('No selected object')
+        if self._selected == '::model':
+            return [self._model]
+        if self._selected == '__all__':
+            # selectall(): every object in the current group scope, tree order.
+            return [o for _n, o in self._selected_scope_objects()]
+        return list(self._named(self._selected))
+
+    def _selected_object(self):
         return self._resolve(self._selected)
 
     def _set_scope(self, scope):
@@ -301,10 +381,11 @@ class FakeFDTD(object):
             self._scope = '::model::' + scope.lstrip(':')
 
     def _delete_selected(self):
+        """Delete every selected object (v202: select() + delete() broadcast)."""
         name = self._selected
         if not name or name == '::model':
             raise KeyError('delete: nothing selected')
-        self._objects.pop(name, None)
+        self._drop_object(name)
         self._selected = None
 
     # ---- lumapi project API ------------------------------------------------
@@ -331,6 +412,35 @@ class FakeFDTD(object):
             return
         self._resolve(name)
         self._selected = name
+
+    def selectall(self):
+        """Select every object in the current group scope.
+
+        v202 fidelity: the selection is a (scope, all) state, so getnumber/get
+        afterwards enumerate the scope's children IN TREE ORDER — which is what
+        the bridge's index-based traversal relies on.
+        """
+        self._selected = '__all__'
+
+    def _selected_scope_objects(self):
+        """(key, obj) pairs whose owning GROUP is the current scope.
+
+        Children of a library group are stored under their relative qualified
+        key ("Qanalysis::t1"), while the scope is the full path
+        ("::model::Qanalysis"), so both sides are normalised before comparing.
+        """
+        scope = self._scope
+        if scope.startswith('::model::'):
+            scope = scope[len('::model::'):]
+        elif scope == '::model':
+            scope = ''
+        out = []
+        for key, objs in self._objects.items():
+            parent = key.rsplit('::', 1)[0] if '::' in key else ''
+            if parent == scope:
+                for o in objs:
+                    out.append((key, o))
+        return out
 
     def getv(self, expr):
         expr = expr.strip()
@@ -364,12 +474,17 @@ class FakeFDTD(object):
                 raise RuntimeError('FakeEngine: unsupported LSF: ' + s)
 
     def _eval_one(self, s):
-        # write("path", get("prop"))
+        # write("path", get("prop"))  or  write("path", get("prop", i))
         m = re.match(
-            r'write\s*\(\s*"([^"]*)"\s*,\s*get\s*\(\s*"([^"]*)"\s*\)\s*\)\s*$', s)
+            r'write\s*\(\s*"([^"]*)"\s*,\s*get\s*\(\s*"([^"]*)"'
+            r'(?:\s*,\s*(\d+))?\s*\)\s*\)\s*$', s)
         if m:
             path, prop = m.group(1), m.group(2)
-            obj = self._selected_object()
+            index = int(m.group(3)) if m.group(3) else None
+            objs = self._selected_objects()
+            if index is not None:
+                objs = objs[index - 1:index]
+            obj = objs[0]
             content = obj.props.get(prop, '')
             if not isinstance(content, str):
                 content = str(content)
@@ -402,6 +517,7 @@ class FakeFDTD(object):
             self._set_scope(m.group(1))
             return True
         if s.startswith('selectall'):
+            self.selectall()
             return True
         # select("...") — quotes inside the name arrive backslash-escaped.
         m = re.match(r'select\s*\(\s*"((?:[^"\\]|\\.)*)"\s*\)\s*$', s)
@@ -456,31 +572,34 @@ class FakeFDTD(object):
         self._results = {}
         wl = np.linspace(500e-9, 800e-9, 20)
         x = np.linspace(-1e-6, 1e-6, 10)
-        for name, obj in self._objects.items():
-            t = obj.type
-            datasets = {}
-            if t == 'Power Monitor':
-                # A power monitor used as a DFT monitor computes E/H datasets
-                # too (when E/H outputs are enabled), matching the real engine.
-                datasets['T'] = {'f': 3e8 / wl, 'lambda': wl,
-                                 'T': np.linspace(0, 1, 20),
-                                 'R': np.linspace(1, 0, 20),
-                                 'P': np.linspace(0.5, 1.0, 20)}
-                datasets['E'] = {'f': 3e8 / wl, 'lambda': wl, 'x': x, 'y': x, 'z': x,
-                                 'Ex': np.ones((10, 10, 10)),
-                                 'Ey': np.ones((10, 10, 10)),
-                                 'Ez': np.zeros((10, 10, 10))}
-            elif t in ('Field Monitor',):
-                datasets['E'] = {'f': 3e8 / wl, 'lambda': wl, 'x': x, 'y': x, 'z': x,
-                                 'Ex': np.ones((10, 10, 10)),
-                                 'Ey': np.ones((10, 10, 10)),
-                                 'Ez': np.zeros((10, 10, 10))}
-            elif t == 'Index Monitor':
-                datasets['index'] = {'x': x, 'y': x, 'z': x,
-                                     'index': np.ones((10, 10, 10)),
-                                     'index_x': np.ones((10, 10, 10))}
-            if datasets:
-                self._results[name] = datasets
+        for name, objs in self._objects.items():
+            for obj in objs:
+                t = obj.type
+                datasets = {}
+                if t == 'Power Monitor':
+                    # A power monitor used as a DFT monitor computes E/H datasets
+                    # too (when E/H outputs are enabled), matching the real engine.
+                    datasets['T'] = {'f': 3e8 / wl, 'lambda': wl,
+                                     'T': np.linspace(0, 1, 20),
+                                     'R': np.linspace(1, 0, 20),
+                                     'P': np.linspace(0.5, 1.0, 20)}
+                    datasets['E'] = {'f': 3e8 / wl, 'lambda': wl, 'x': x, 'y': x,
+                                     'z': x,
+                                     'Ex': np.ones((10, 10, 10)),
+                                     'Ey': np.ones((10, 10, 10)),
+                                     'Ez': np.zeros((10, 10, 10))}
+                elif t in ('Field Monitor',):
+                    datasets['E'] = {'f': 3e8 / wl, 'lambda': wl, 'x': x, 'y': x,
+                                     'z': x,
+                                     'Ex': np.ones((10, 10, 10)),
+                                     'Ey': np.ones((10, 10, 10)),
+                                     'Ez': np.zeros((10, 10, 10))}
+                elif t == 'Index Monitor':
+                    datasets['index'] = {'x': x, 'y': x, 'z': x,
+                                         'index': np.ones((10, 10, 10)),
+                                         'index_x': np.ones((10, 10, 10))}
+                if datasets:
+                    self._results[name] = datasets
         if 'FDTD' in self._objects:
             self._results['FDTD'] = {
                 'T': {'f': 3e8 / wl, 'lambda': wl, 'T': np.linspace(0, 1, 20)},
@@ -499,15 +618,48 @@ class FakeFDTD(object):
             return None
 
         if func_name == 'getid':
-            return '\n'.join(n for n, o in self._objects.items()
-                             if o.scope == self._scope)
+            # v202 returns PATH STRINGS ("::model::mesh"). Two objects sharing
+            # a name therefore return the SAME string — which is exactly why
+            # getid cannot enumerate duplicates, and why the bridge walks by
+            # selection index instead.
+            return '\n'.join('::model::' + key
+                             for key, _o in self._selected_scope_objects())
+
+        if func_name == 'getnumber':
+            objs = self._selected_objects()
+            return float(len(objs))
+
+        if func_name == 'unselectall':
+            self._selected = None
+            return None
+
+        if func_name == 'getnamednumber':
+            # v202: number of objects with this name (group-qualified paths work).
+            name = args[0]
+            short = name[len('::model::'):] if name.startswith('::model::') else name
+            return float(self._named_number(short))
 
         if func_name == 'getnamed':
-            obj = self._resolve(args[0])
+            index = int(args[2]) if len(args) > 2 else None
+            objs = self._named(args[0] if not args[0].startswith('::model::')
+                               else args[0][len('::model::'):])
             if len(args) == 1:
                 # v202: getnamed(obj) returns the property-name list.
+                obj = self._resolve(args[0])
                 return '\n'.join(sorted(set(obj.props) | {'type'}))
             prop = args[1]
+            # v202: an unindexed read of a duplicated name is NOT "the first
+            # one" — the engine documents "smallest value". Reproduce that so a
+            # regression to unindexed reads shows up as a value error.
+            if index is None and len(objs) > 1 and prop != 'type':
+                vals = [o.props.get(prop) for o in objs if prop in o.props]
+                nums = [v for v in vals if isinstance(v, (int, float))]
+                if nums and len(nums) == len(vals):
+                    if prop not in objs[0].props:
+                        raise KeyError('Property not found: %s.%s'
+                                       % (args[0], prop))
+                    return min(nums)
+            obj = self._resolve(args[0], index)
             if prop == 'type':
                 return obj.type
             if prop not in obj.props:
@@ -516,19 +668,45 @@ class FakeFDTD(object):
 
         if func_name == 'setnamed':
             target, prop, value = args[0], args[1], args[2]
-            obj = self._resolve(target)
+            index = int(args[3]) if len(args) > 3 else None
+            if target == '::model':
+                # The model root is a single object, addressed by name.
+                objs = [self._model]
+                short = '::model'
+            else:
+                short = target[len('::model::'):] \
+                    if target.startswith('::model::') else target
+                objs = [self._resolve(target, index)] if index is not None \
+                    else list(self._named(short))
+            if not objs:
+                raise KeyError('Object not found: %s' % target)
             # v202 fidelity: setnamed can only UPDATE an existing property. It
             # cannot create one ("in setnamed, the requested property was not
             # found") — the old fake silently created model variables here,
             # which hid the fact that addvar is gone from v202.
-            if prop not in obj.props:
-                raise KeyError('in setnamed, the requested property was not found')
-            # v202 fidelity: a property that sits behind an "override ..."
-            # toggle reports itself as inactive rather than missing.
-            if prop == 'mesh order' and not obj.props.get(
-                    'override mesh order from material database'):
-                raise RuntimeError('in setnamed, the requested property is inactive')
-            obj.props[prop] = value
+            # An unindexed setnamed applies to EVERY same-named object.
+            for obj in objs:
+                if prop not in obj.props:
+                    raise KeyError(
+                        'in setnamed, the requested property was not found')
+                # v202 fidelity: a property that sits behind an "override ..."
+                # toggle reports itself as inactive rather than missing.
+                if prop == 'mesh order' and not obj.props.get(
+                        'override mesh order from material database'):
+                    raise RuntimeError(
+                        'in setnamed, the requested property is inactive')
+            for obj in objs:
+                if prop == 'name':
+                    # Renaming through setnamed must respect the index too.
+                    if short != '::model':
+                        self._rename_object(
+                            short, value,
+                            index if index is not None else None)
+                    break
+                if prop not in obj.props:
+                    raise KeyError(
+                        'in setnamed, the requested property was not found')
+                obj.props[prop] = value
             return None
 
         if func_name == 'get':
@@ -540,16 +718,33 @@ class FakeFDTD(object):
                 if prop not in sw['props']:
                     raise KeyError('Property not found on selected sweep')
                 return sw['props'][prop]
-            obj = self._selected_object()
+            # v202: get(prop, i) addresses the i-th SELECTED object.
+            objs = self._selected_objects()
+            index = int(args[1]) if len(args) > 1 else None
+            if index is not None:
+                if not (1 <= index <= len(objs)):
+                    raise IndexError('in get, the index %d is out of range'
+                                     % index)
+                objs = [objs[index - 1]]
+            obj = objs[0]
             prop = args[0]
             if prop == 'type':
                 return obj.type
+            if prop == 'name':
+                # The short name, not the qualified storage key.
+                return obj.props.get('name', '')
             if prop not in obj.props:
                 raise KeyError('Property not found on selected: %s' % prop)
+            # Unindexed read of a duplicated name: engine returns the smallest.
+            if index is None and len(objs) > 1:
+                nums = [o.props.get(prop) for o in objs]
+                if all(isinstance(v, (int, float)) for v in nums):
+                    return min(nums)
             return obj.props[prop]
 
         if func_name == 'set':
             prop, value = args[0], args[1]
+            index = int(args[2]) if len(args) > 2 else None
             if self._selected in self._sweeps:
                 if prop == 'name':
                     old = self._selected
@@ -560,17 +755,36 @@ class FakeFDTD(object):
                 else:
                     self._sweeps[self._selected]['props'][prop] = value
                 return None
-            obj = self._selected_object()
+            objs = self._selected_objects()
+            if index is not None:
+                if not (1 <= index <= len(objs)):
+                    raise IndexError('in set, the index %d is out of range'
+                                     % index)
+                objs = [objs[index - 1]]
             if prop == 'name':
+                # v202: renaming through set() with an index renames just that
+                # one; without an index it renames every selected object. The
+                # selection follows the renamed object(s), as in the real
+                # engine (a later set()/get() acts on the new name).
                 newname = value
                 oldname = self._selected
                 if newname != oldname and oldname not in ('::model', None):
-                    self._objects.pop(oldname, None)
-                    self._objects[newname] = obj
+                    for obj in list(objs):
+                        cur = obj.props['name']
+                        self._rename_object(cur, newname,
+                                            self._named(cur).index(obj) + 1)
                     self._selected = newname
-                    obj.props['name'] = newname
             else:
-                obj.props[prop] = value
+                # Unindexed set() broadcasts to every selected object. A
+                # property that does not exist is an ERROR, as on the real
+                # engine — silently accepting it would let model_add report
+                # "ok" for a property it never applied.
+                for obj in objs:
+                    if prop not in obj.props:
+                        raise KeyError(
+                            'in set, the requested property was not found')
+                for obj in objs:
+                    obj.props[prop] = value
             return None
 
         if func_name == 'addgridattribute':
@@ -595,7 +809,7 @@ class FakeFDTD(object):
             obj.props['name'] = name
             obj.props['enabled'] = True
             self._apply_defaults(obj)
-            self._objects[name] = obj
+            self._add_object(name, obj)
             self._selected = name
             return None
 
@@ -613,7 +827,7 @@ class FakeFDTD(object):
             obj.props['name'] = name
             obj.props['enabled'] = True
             self._apply_defaults(obj)
-            self._objects[name] = obj
+            self._add_object(name, obj)
             self._selected = name
             return None
 
@@ -624,7 +838,7 @@ class FakeFDTD(object):
             obj.props['name'] = name
             obj.props['enabled'] = True
             self._apply_defaults(obj)
-            self._objects[name] = obj
+            self._add_object(name, obj)
             self._selected = name
             return None
 
@@ -649,7 +863,7 @@ class FakeFDTD(object):
             self._apply_defaults(obj)
             if len(args) >= 4 and args[3]:
                 obj.props['material'] = args[3]
-            self._objects[name] = obj
+            self._add_object(name, obj)
             self._selected = name
             return 1.0
 
@@ -672,7 +886,7 @@ class FakeFDTD(object):
                 obj.props['setup script'] = ('addtime; set("name","t1");\n'
                                              '# library setup script (fake)')
                 obj.props['analysis script'] = '# library analysis script (fake)'
-            self._objects[name] = obj
+            self._add_object(name, obj)
             for child in children:
                 kid = _Obj('Waveguide' if type_str == 'Structure Group'
                            else 'TimeMonitor')
@@ -680,7 +894,7 @@ class FakeFDTD(object):
                 kid.props['name'] = child
                 kid.props['enabled'] = True
                 self._apply_defaults(kid)
-                self._objects['%s::%s' % (name, child)] = kid
+                self._add_object('%s::%s' % (name, child), kid)
             self._selected = name
             return None
 

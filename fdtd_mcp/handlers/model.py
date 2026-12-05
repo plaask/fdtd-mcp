@@ -63,7 +63,15 @@ class ModelHandlers(BridgeBase):
             self._reset_to_model_root()
 
     def _traverse_scope(self, scope, prop_list, enabled_only, result_list, seen):
-        """Worker for _traverse — recurses into itself, not through the guard."""
+        """Worker for _traverse — recurses into itself, not through the guard.
+
+        Objects are enumerated by SELECTION INDEX, not by getid() strings.
+        Verified live on v202: getid() returns path strings ("::model::mesh"),
+        and two objects sharing a name return the SAME string, so the old
+        `if obj_id in seen: continue` silently dropped every duplicate — a model
+        with two meshes reported one. get("name", i) over selectall() keeps them,
+        and `index` records which occurrence each entry is.
+        """
         # Navigate to target scope from root
         self._fsp.eval('groupscope("::model");')
         if scope != '::model':
@@ -71,44 +79,81 @@ class ModelHandlers(BridgeBase):
             for part in parts:
                 if part:
                     self._fsp.eval('groupscope(%s);' % lsf_quote(part))
-        self._fsp.eval('selectall();')
-        ids_raw = self._call_lsf('getid')
-        ids_str = str(ids_raw) if ids_raw else ''
-        if not ids_str:
+        # Guard against pathological nesting; a real tree is shallow.
+        if scope in seen:
             return
-        for obj_id in ids_str.split('\n'):
-            obj_id = obj_id.strip()
-            if not obj_id or obj_id in seen:
-                continue
-            seen.add(obj_id)
+        seen.add(scope)
+
+        self._fsp.eval('selectall();')
+        try:
+            total = int(float(str(self._call_lsf('getnumber')).strip()))
+        except Exception:
+            total = 0
+        if total <= 0:
+            return
+
+        # Snapshot the selection first: reading properties by index is only
+        # valid while this scope's children are the selection, and recursing
+        # below re-navigates the engine.
+        entries = []
+        occurrences = {}
+        for i in range(1, total + 1):
             try:
-                t = self._call_lsf('getnamed', obj_id, 'type')
-                obj = {'name': obj_id, 'type': str(t)}
-                for prop in prop_list:
-                    try:
-                        obj[prop] = self._sanitize(
-                            self._call_lsf('getnamed', obj_id, prop))
-                    except Exception:
-                        pass
-                # enabled_only filter (if enabled property was read)
-                if enabled_only:
-                    en = obj.get('enabled')
-                    if en is not None and not en:
-                        # Skip disabled objects (but still recurse groups)
-                        if str(t) in ('Structure Group', 'Analysis Group'):
-                            self._traverse_scope(scope + '::' + obj_id, prop_list,
-                                                 enabled_only, result_list, seen)
-                        continue
-                result_list.append(obj)
-                try:
-                    self._seen_objects.add(obj_id)
-                except AttributeError:
-                    pass
-                if str(t) in ('Structure Group', 'Analysis Group'):
-                    self._traverse_scope(scope + '::' + obj_id, prop_list,
-                                         enabled_only, result_list, seen)
+                short = str(self._read_selected('name', i))
+                t = str(self._read_selected('type', i))
             except Exception:
+                continue
+            occurrences[short] = occurrences.get(short, 0) + 1
+            # `name` keeps the historical contract: a path relative to ::model
+            # ("FDTD", "Qanalysis", "Qanalysis::t1"), which is what the old
+            # getid()-based walk produced and what every consumer — stack_report,
+            # library_insert, result_list — already depends on. `short_name` is
+            # the bare name, `path` the fully qualified form, and `index` carries
+            # the part a path CANNOT express: which of several same-named objects
+            # this entry is.
+            rel = scope[len('::model::'):] if scope.startswith('::model::') else ''
+            rel_name = (rel + '::' + short) if rel else short
+            entry = {'name': rel_name, 'short_name': short,
+                     'path': scope + '::' + short,
+                     'type': t, 'index': occurrences[short], 'scope': scope}
+            for prop in prop_list:
+                try:
+                    entry[prop] = self._sanitize(self._read_selected(prop, i))
+                except Exception:
+                    pass
+            entries.append(entry)
+
+        for entry in entries:
+            t = entry['type']
+            full = entry['path']
+            if entry['index'] > 1:
+                # Same name, different object: the path string cannot tell them
+                # apart, so expose the index instead of pretending it is unique.
+                entry['duplicate_name'] = True
+            is_group = t in ('Structure Group', 'Analysis Group')
+            if enabled_only:
+                en = entry.get('enabled')
+                if en is not None and not en:
+                    # Skip disabled objects (but still recurse groups)
+                    if is_group and entry['index'] == 1:
+                        self._traverse_scope(full, prop_list, enabled_only,
+                                             result_list, seen)
+                    continue
+            result_list.append(entry)
+            try:
+                # Keep the historical relative-name form: result_list's orphan
+                # detection compares these against monitor names, which it
+                # reads from the same walk.
+                self._seen_objects.add(entry['name'])
+            except AttributeError:
                 pass
+            if is_group:
+                # A group reached by name resolves to the FIRST same-named one,
+                # so recursing into a duplicated group would report the wrong
+                # children; recurse once and say so.
+                if entry['index'] == 1:
+                    self._traverse_scope(full, prop_list, enabled_only,
+                                         result_list, seen)
 
     def _classify_source(self, t):
         """Return explicit source_kind label from object type string."""
@@ -550,35 +595,105 @@ class ModelHandlers(BridgeBase):
             result['warnings'] = warnings
         return result
 
-    def _cmd_model_get(self, p):
-        """Get full properties of ONE named object with type discriminator.
-        For groups and ::model, also returns scripts and variables.
+    # Properties quoted in an ambiguity report so the objects can be told apart.
+    _IDENTITY_PROPS = ['type', 'x', 'y', 'z', 'x span', 'y span', 'z span',
+                       'material', 'enabled']
+
+    def _read_one_object(self, name, index, include_all):
+        """Read every advertised property of ONE object (index-th of the name).
+
+        `index` is 1-based; it is passed to getnamed so same-named siblings do
+        not alias each other. Verified live on v202: getnamed(name, prop, i)
+        addresses the i-th same-named object in tree order.
+
+        The occurrence number is reported as `object_index`, NOT `index`:
+        "index" is itself a scene property (a material's refractive index) and
+        the property loop below would overwrite it.
         """
-        self._require_project()
-        name = self._resolve_name(p['name'])
-        include_all = bool(p.get('include_all_properties', False))
-        out = {'name': name}
+        out = {'object_index': index}
         try:
-            t = self._call_lsf('getnamed', name, 'type')
+            t = self._call_lsf('getnamed', name, 'type', index)
             t_str = str(t)
             out['type'] = t_str
             sk = self._classify_source(t_str)
             if sk:
                 out['source_kind'] = sk
         except Exception as e:
-            raise BridgeError('Object not found: %s (%s)' % (name, str(e)[:_ERR_MSG]))
+            raise BridgeError('Object not found: %s[%s] (%s)'
+                              % (name, index, str(e)[:_ERR_MSG]))
         for prop in self._SCENE_PROPS:
             try:
                 out[prop] = self._sanitize(
-                    self._call_lsf('getnamed', name, prop))
+                    self._call_lsf('getnamed', name, prop, index))
             except Exception:
                 pass
+        return out
+
+    def _cmd_model_get(self, p):
+        """Get full properties of a named object, resolving same-name ambiguity.
+
+        Lumerical addresses objects as (name, index). A name can be shared by
+        several objects — two meshes, two monitors named "mesh" — and an
+        unindexed read does NOT mean "the first one": verified live on v202, it
+        returns the SMALLEST value among them. So:
+          * index given          -> exactly that object, flat result,
+          * one object with name -> flat result (unchanged shape),
+          * several              -> {ambiguous: true, count, objects: [...]}.
+        """
+        self._require_project()
+        res = self._resolve_objects(p['name'])
+        name = res['name']
+        count = res['count']
+        include_all = bool(p.get('include_all_properties', False))
+        wanted = p.get('index')
+
+        if wanted is not None:
+            try:
+                wanted = int(wanted)
+            except (TypeError, ValueError):
+                raise BridgeError('index must be an integer (1-based), got %r'
+                                  % (p.get('index'),))
+            if count and not (1 <= wanted <= count):
+                raise BridgeError(
+                    '"%s" has %d object(s); index must be 1..%d'
+                    % (name, count, count))
+            out = self._read_one_object(name, wanted, include_all)
+            out['name'] = name
+            out['count'] = count
+            out = self._augment_object_detail(name, out, include_all, wanted)
+            return out
+        if count > 1:
+            objects = [self._read_one_object(name, i, False)
+                       for i in range(1, count + 1)]
+            return {
+                'name': name,
+                'ambiguous': True,
+                'count': count,
+                'objects': objects,
+                'hint': ('%d objects are named "%s". Every entry above is a '
+                         'different object; index is 1-based in object-tree '
+                         'order. Re-read one with model_get(name="%s", index=N). '
+                         'Note that an unindexed read in Lumerical returns the '
+                         'smallest value among them, not the first.'
+                         % (count, name, name)),
+            }
+
+        out = {'name': name, 'count': count} if count else {'name': name}
+        out = self._read_one_object(name, 1, include_all)
+        out['name'] = name
+        if count:
+            out['count'] = count
+        return self._augment_object_detail(name, out, include_all, 1)
+
+    def _augment_object_detail(self, name, out, include_all, index):
+        """Add user properties, the full property dump, scripts and variables."""
         # User-declared properties (model variables, group parameters) are not in
         # _SCENE_PROPS — without this a property created by model_set would be
         # invisible to model_get.
         for uprop in self._query_user_props(name):
             try:
-                out[uprop] = self._sanitize(self._call_lsf('getnamed', name, uprop))
+                out[uprop] = self._sanitize(
+                    self._call_lsf('getnamed', name, uprop, index))
             except Exception:
                 pass
         if include_all:
@@ -595,15 +710,15 @@ class ModelHandlers(BridgeBase):
                     continue
                 try:
                     out[prop] = self._sanitize(
-                        self._call_lsf('getnamed', name, prop))
+                        self._call_lsf('getnamed', name, prop, index))
                 except Exception:
                     pass
             out['all_properties_count'] = len(all_props)
         # For groups and ::model, also include scripts and variables
-        t_str = out.get('type', str(t)) if 'type' in out else ''
+        t_str = str(out.get('type', '') or '')
         if name == '::model' or t_str in ('Analysis Group', 'Structure Group'):
             try:
-                scripts = self._cmd_get_script({'name': name})
+                scripts = self._cmd_get_script({'name': name, 'index': index})
                 out['scripts'] = scripts
             except Exception:
                 pass
@@ -615,6 +730,46 @@ class ModelHandlers(BridgeBase):
                 except Exception:
                     pass
         return out
+
+    def _apply_properties_to_selection(self, properties, type_codes):
+        """Set properties on the CURRENTLY SELECTED object only.
+
+        Used by model_add right after an add* command, when the new object is
+        the sole selection. This is deliberately selection-based rather than
+        name-based: the engine's auto-generated names are not unique (addmesh
+        always produces "mesh", undeduplicated), and setnamed() on a shared name
+        broadcasts to every namesake — which silently rewrote the object created
+        by the previous model_add call.
+
+        Returns {property: reason} for the ones that failed.
+        """
+        failures = {}
+        for prop, val in properties.items():
+            type_code = type_codes.get(prop)
+            try:
+                self._call_lsf('set', prop, val)
+                continue
+            except Exception as e:
+                err = str(e)[:_ERR_MSG]
+            # A property that cannot be written directly may still need the
+            # declare-on-a-group route (model root / Structure / Analysis
+            # Group). The function depends on the selection's real type.
+            try:
+                obj_type = str(self._call_lsf('get', 'type'))
+            except Exception:
+                obj_type = ''
+            func = user_prop_function('', obj_type)
+            if func is not None:
+                code = self._lsf_type_code(val, type_code)
+                try:
+                    self._call_lsf(func, prop, code, val)
+                    continue
+                except Exception as e2:
+                    failures[prop] = '%s | %s(%s) failed: %s' % (
+                        err, func, prop, str(e2)[:_ERR_MSG])
+                    continue
+            failures[prop] = err
+        return failures
 
     def _cmd_model_add(self, p):
         """Add any object type to the model tree."""
@@ -653,25 +808,31 @@ class ModelHandlers(BridgeBase):
             self._call_lsf(func)
             # Get auto-generated name from the now-selected object
             try:
-                created_name = str(self._call_lsf('get', 'name'))
+                auto_name = str(self._call_lsf('get', 'name'))
             except Exception:
-                created_name = obj_type
+                auto_name = obj_type
+            created_name = auto_name
 
-            # Rename if user specified a name
-            if name and created_name != name:
-                self._call_lsf('set', 'name', name)
-                created_name = name
-
-            # Set initial properties. Failures are reported, never swallowed:
-            # a silent no-op here made "model_add(...) -> ok" a lie.
+            # Set initial properties on the SELECTION, never through the name.
+            #
+            # Verified live on v202: the auto-generated name is NOT unique and
+            # is not deduplicated — addmesh always yields "mesh", so a second
+            # addmesh produces a namesake. setnamed("mesh", prop, value) then
+            # broadcasts to EVERY object called "mesh", which silently rewrote
+            # the previously-created one (observed: two meshes both ended up
+            # with the second one's dx). Right after an add* the new object is
+            # the sole selection (getnumber()==1), so set() targets it exactly.
             failures = {}
             if properties:
                 type_codes = p.get('property_types') or {}
-                for prop, val in properties.items():
-                    ok, reason = self._set_object_prop(
-                        created_name, prop, val, type_codes.get(prop))
-                    if not ok:
-                        failures[prop] = reason
+                failures = self._apply_properties_to_selection(
+                    properties, type_codes)
+
+            # Rename last: a rename is unambiguous because it acts on the
+            # selection, not on a (possibly shared) name.
+            if name and created_name != name:
+                self._call_lsf('set', 'name', name)
+                created_name = name
         finally:
             # Return to root
             if scope != '::model':
@@ -687,11 +848,76 @@ class ModelHandlers(BridgeBase):
         return result
 
     def _cmd_model_delete(self, p):
-        """Delete an object by name."""
+        """Delete an object, resolving same-name ambiguity.
+
+        select("name") + delete() removes EVERY object sharing the name
+        (verified live on v202: two duplicates both disappeared), so a duplicated
+        name is refused unless index= (one object) or all=true (every one) is
+        given. Deleting one of several requires renaming it out of the collision
+        first, because the engine has no "delete the i-th object" primitive —
+        the rename/delete/rename-back path below is the one verified to work.
+        """
         self._require_project()
-        name = self._resolve_name(p['name'])
+        index = p.get('index')
+        all_objects = bool(p.get('all'))
+        res = self._resolve_objects(p['name'])
+        name, count = res['name'], res['count']
+
+        if count == 0:
+            raise BridgeError('Object not found: %s' % p['name'])
+
+        if count > 1 and index is None and not all_objects:
+            candidates = self._duplicate_summary(
+                name, count, ('type', 'x', 'y', 'z', 'material'))
+            raise BridgeError(
+                '%d objects are named "%s"; deleting by name would remove all of '
+                'them. Pass index=N (1-based, in object-tree order) to delete '
+                'exactly one, or all=true to delete every one of them. '
+                'Candidates: %s' % (count, name, json.dumps(candidates)))
+
+        if index is not None:
+            index = int(index)
+            if count and not (1 <= index <= count):
+                raise BridgeError('"%s" has %d object(s); index must be 1..%d'
+                                  % (name, count, count))
+            if count <= 1:
+                self._fsp.eval('select(%s); delete();' % lsf_quote(name))
+                return {'status': 'ok', 'deleted': name, 'count': 1}
+            # Separate the wanted object from its namesakes, delete it, then put
+            # the survivors' name back.
+            tmp = self._unique_temp_name(name)
+            try:
+                self._call_lsf('setnamed', name, 'name', tmp, index)
+            except Exception as e:
+                raise BridgeError(
+                    'could not separate "%s"[%d] from its %d namesakes to delete '
+                    'it: %s' % (name, index, count, str(e)[:_ERR_MSG]))
+            try:
+                self._fsp.eval('select(%s); delete();' % lsf_quote(tmp))
+            except Exception as e:
+                # Put the name back before reporting: the object must not be
+                # left renamed just because the delete failed.
+                try:
+                    self._call_lsf('setnamed', tmp, 'name', name)
+                except Exception:
+                    pass
+                raise BridgeError('delete of "%s" failed: %s'
+                                  % (name, str(e)[:_ERR_MSG]))
+            remaining = self._count_named(tmp)
+            if remaining:
+                try:
+                    self._call_lsf('setnamed', tmp, 'name', name)
+                except Exception:
+                    pass
+            return {'status': 'ok', 'deleted': name, 'index': index,
+                    'remaining_with_name': count - 1}
+
         self._fsp.eval('select(%s); delete();' % lsf_quote(name))
-        return {'status': 'ok', 'deleted': name}
+        out = {'status': 'ok', 'deleted': name, 'count': count}
+        if count > 1:
+            out['deleted_count'] = count
+            out['applied_to_all'] = True
+        return out
 
     def _lsf_type_code(self, value, explicit=None):
         """Resolve the INTEGER property-type code for adduserprop/addanalysisprop.
@@ -719,7 +945,7 @@ class ModelHandlers(BridgeBase):
             return _LSF_PROP_TYPES['text']
         return _LSF_PROP_TYPES['number']
 
-    def _create_user_prop(self, obj, prop, value, type_code=None):
+    def _create_user_prop(self, obj, prop, value, type_code=None, index=None):
         """Declare a new parameter/property on ::model or a group.
 
         Verified live on v202: addvar/setvar/getvar are gone and setnamed cannot
@@ -737,7 +963,7 @@ class ModelHandlers(BridgeBase):
         Returns (ok, reason); reason is None on success.
         """
         try:
-            obj_type = str(self._call_lsf('getnamed', obj, 'type'))
+            obj_type = str(self._read_named(obj, 'type', index))
         except Exception as e:
             return False, 'type lookup failed: ' + str(e)[:_ERR_MSG]
 
@@ -750,7 +976,7 @@ class ModelHandlers(BridgeBase):
 
         code = self._lsf_type_code(value, type_code)
         try:
-            self._select_by_name(obj)
+            self._select_one(obj, index)
             self._call_lsf(func, prop, code, value)
         except Exception as e:
             return False, '%s(%s) failed: %s' % (func, prop, str(e)[:_ERR_MSG])
@@ -758,14 +984,14 @@ class ModelHandlers(BridgeBase):
         # (The two namespaces share names, so an existing "gap" turns a new
         # declaration into "gap2" — reading the requested name back catches it.)
         try:
-            self._call_lsf('getnamed', obj, prop)
+            self._read_named(obj, prop, index)
         except Exception:
             return False, ('%s reported success but "%s" is still not readable '
                            '(a property namespace collision may have created a '
                            'suffixed clone)' % (func, prop))
         return True, None
 
-    def _add_analysis_result(self, obj, result_name):
+    def _add_analysis_result(self, obj, result_name, index=None):
         """Declare an analysis result (the Results table of that dialog).
 
         Verified live on v202: `addanalysisresult("name")` takes ONE argument on
@@ -773,14 +999,14 @@ class ModelHandlers(BridgeBase):
         fail there.
         """
         try:
-            self._select_by_name(obj)
+            self._select_one(obj, index)
             self._call_lsf('addanalysisresult', result_name)
         except Exception as e:
             return False, 'addanalysisresult(%s) failed: %s' % (
                 result_name, str(e)[:_ERR_MSG])
         return True, None
 
-    def _set_object_prop(self, obj, prop, value, type_code=None):
+    def _set_object_prop(self, obj, prop, value, type_code=None, index=None):
         """Set one property, creating it first when it does not exist yet.
 
         1) setnamed handles every pre-existing (active) property on any object.
@@ -790,10 +1016,16 @@ class ModelHandlers(BridgeBase):
            adduserprop/addanalysisprop (model root, Structure or Analysis Group
            only) and verify.
 
+        `index` addresses the index-th same-named object; without it setnamed
+        writes to EVERY object sharing the name (verified live on v202).
+
         Returns (ok, reason); reason is None on success.
         """
         try:
-            self._call_lsf('setnamed', obj, prop, value)
+            if index is None:
+                self._call_lsf('setnamed', obj, prop, value)
+            else:
+                self._call_lsf('setnamed', obj, prop, value, int(index))
             return True, None
         except Exception as e:
             setnamed_err = str(e)[:_ERR_MSG]
@@ -811,12 +1043,40 @@ class ModelHandlers(BridgeBase):
                 '{"override mesh order from material database": 1, '
                 '"mesh order": 2} for a primitive)')
 
-        ok, reason = self._create_user_prop(obj, prop, value, type_code)
+        ok, reason = self._create_user_prop(obj, prop, value, type_code, index)
         if ok:
             return True, None
         if setnamed_err and reason:
             return False, setnamed_err + ' | ' + reason
         return False, setnamed_err or reason
+
+    def _guard_write_target(self, name, index, all_objects, what):
+        """Refuse to act on an ambiguous name unless the caller said which.
+
+        Verified live on v202: an unindexed setnamed()/delete() applies to EVERY
+        object sharing the name. Silently broadcasting a write, or deleting more
+        objects than the caller asked for, is the worst failure mode here, so an
+        ambiguous name without index/all is an error that lists the candidates.
+
+        Returns (resolved_name, count).
+        """
+        res = self._resolve_objects(name)
+        resolved, count = res['name'], res['count']
+        if count > 1 and index is None and not all_objects:
+            candidates = self._duplicate_summary(
+                resolved, count, ('type', 'x', 'y', 'z', 'material'))
+            raise BridgeError(
+                '%d objects are named "%s"; %s them all would be wrong and '
+                'guessing one is not possible. Pass index=N (1-based, in '
+                'object-tree order) to address exactly one, or all=%s to act on '
+                'every one of them. Candidates: %s'
+                % (count, resolved, what,
+                   'true' if what == 'setting' else 'true',
+                   json.dumps(candidates)))
+        if index is not None and count and not (1 <= int(index) <= count):
+            raise BridgeError('"%s" has %d object(s); index must be 1..%d'
+                              % (resolved, count, count))
+        return resolved, count
 
     def _cmd_model_set(self, p):
         """Set parameters/properties on an object.
@@ -827,17 +1087,23 @@ class ModelHandlers(BridgeBase):
         declared on the model root and on Structure/Analysis Groups, so that
         model parameters show up in the Analysis > Variables table and results in
         the Results table of the GUI's "Edit analysis group" dialog.
+
+        A name shared by several objects is refused unless index= (one object)
+        or all=true (every one) is given: unindexed setnamed broadcasts to all.
         """
         self._require_project()
+        index = p.get('index')
+        all_objects = bool(p.get('all'))
         if 'properties' in p or 'results' in p:
-            obj = self._resolve_name(p.get('name', '::model'))
+            obj, count = self._guard_write_target(
+                p.get('name', '::model'), index, all_objects, 'setting')
             type_codes = p.get('property_types') or {}
             set_count = 0
             failed = []
             failures = {}
             for prop, value in (p.get('properties') or {}).items():
                 ok, reason = self._set_object_prop(
-                    obj, prop, value, type_codes.get(prop))
+                    obj, prop, value, type_codes.get(prop), index)
                 if ok:
                     set_count += 1
                 else:
@@ -847,7 +1113,7 @@ class ModelHandlers(BridgeBase):
             results_added = []
             results_failed = {}
             for result_name in (p.get('results') or []):
-                ok, reason = self._add_analysis_result(obj, result_name)
+                ok, reason = self._add_analysis_result(obj, result_name, index)
                 if ok:
                     results_added.append(result_name)
                 else:
@@ -863,6 +1129,12 @@ class ModelHandlers(BridgeBase):
                 status = 'error'
             out = {'status': status, 'object': obj,
                    'properties_set': set_count}
+            if count > 1:
+                out['objects_matched'] = count
+                if index is not None:
+                    out['index'] = int(index)
+                elif all_objects:
+                    out['applied_to_all'] = True
             if p.get('results') is not None:
                 out['results_added'] = results_added
             if failed:
@@ -894,8 +1166,10 @@ class ModelHandlers(BridgeBase):
             obj = p.get('name', '::model')
             prop = p.get('property', p.get('name'))
         value = p['value']
+        obj, _count = self._guard_write_target(obj, index, all_objects,
+                                               'setting')
         ok, reason = self._set_object_prop(
-            obj, prop, value, p.get('property_type'))
+            obj, prop, value, p.get('property_type'), index)
         if not ok:
             raise BridgeError('could not set "%s" on %s: %s'
                               % (prop, obj, reason))
@@ -904,15 +1178,16 @@ class ModelHandlers(BridgeBase):
     def _cmd_get_script(self, p):
         self._require_project()
         name = p.get('name', '::model')
+        index = p.get('index')
         result = {}
-        self._select_by_name(name)
+        self._select_one(name, index)
 
         # ::model + Analysis Group have setup/analysis scripts.
         # Structure Group has a single 'script' property.
         if name == '::model':
             props = [('setup script','setup'), ('analysis script','analysis')]
         else:
-            obj_type = str(self._call_lsf('get', 'type'))
+            obj_type = str(self._read_selected('type', index))
             if obj_type == 'Analysis Group':
                 props = [('setup script','setup'), ('analysis script','analysis')]
             elif obj_type == 'Structure Group':
@@ -930,10 +1205,13 @@ class ModelHandlers(BridgeBase):
                     os.remove(tmp_path)
                 except OSError:
                     pass
-                self._fsp.eval(
-                    'write(%s, get(%s));'
-                    % (lsf_quote(tmp_path), lsf_quote(stype))
-                )
+                # Index form: a duplicated name selects several objects, and an
+                # unindexed get() would read only the first (or the smallest).
+                if index is None:
+                    fetch = 'get(%s)' % lsf_quote(stype)
+                else:
+                    fetch = 'get(%s, %d)' % (lsf_quote(stype), int(index))
+                self._fsp.eval('write(%s, %s);' % (lsf_quote(tmp_path), fetch))
                 content = None
                 for enc in ['utf-8', 'gbk', 'gb2312', 'gb18030']:
                     try:
@@ -963,17 +1241,17 @@ class ModelHandlers(BridgeBase):
         stype = p.get('script_type') or p.get('type')  # 'setup' or 'analysis'
         content = p['content']
 
-        self._select_by_name(name)
+        self._select_one(name, p.get('index'))
         if name == '::model':
             script_prop = stype + ' script'
         else:
-            obj_type = str(self._call_lsf('get', 'type'))
+            obj_type = str(self._read_selected('type', p.get('index')))
             if obj_type == 'Analysis Group':
                 script_prop = stype + ' script'
             else:
                 script_prop = 'script'
 
-        self._call_lsf('set', script_prop, content)
+        self._write_selected(script_prop, content, p.get('index'))
         return {'status': 'ok', 'object': name, 'script_type': script_prop}
 
     def _cmd_model_script(self, p):

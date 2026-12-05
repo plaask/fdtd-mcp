@@ -212,6 +212,92 @@ def main():
     n = (r.get('n') or [None])[0]
     check('material_index yy component', n is not None and abs(n - 3.0) < 0.01, r)
 
+    # --- duplicate object names: the (name, index) addressing model ---------
+    #
+    # Verified live on v202: a name is NOT unique, getid() returns the same path
+    # string for same-named objects, an UNINDEXED read returns the smallest
+    # value among them, and an UNINDEXED write/delete hits ALL of them. These
+    # checks pin the tool behaviour that depends on that.
+    call(b, 'model_add', type='rectangle', name='dupobj',
+         properties={'x': 1e-7})
+    call(b, 'model_add', type='rectangle', name='dupobj',
+         properties={'x': 9e-7})
+
+    r = call(b, 'execute', code='?getnamednumber("dupobj")')
+    check('getnamednumber sees both same-named objects',
+          r.get('result') == 2, r)
+
+    # model_get must NOT silently return one of them
+    r = call(b, 'model_get', name='dupobj')
+    check('model_get reports ambiguity instead of guessing',
+          r.get('ambiguous') is True and r.get('count') == 2, r)
+    xs = sorted(o.get('x') for o in (r.get('objects') or []))
+    check('model_get lists BOTH objects with their real values',
+          xs == [1e-7, 9e-7], r.get('objects'))
+
+    # Index order follows the object tree, which is NOT necessarily insertion
+    # order, so pin which index holds which value before relying on it.
+    r = call(b, 'execute', code='?getnamed("dupobj","x",1)')
+    x_at_1 = r.get('result')
+    r = call(b, 'execute', code='?getnamed("dupobj","x",2)')
+    x_at_2 = r.get('result')
+    check('the two indexes hold the two distinct values',
+          sorted([x_at_1, x_at_2]) == [1e-7, 9e-7],
+          (x_at_1, x_at_2))
+    target_index = 2
+    other_index = 1
+    target_x = x_at_2
+    other_x = x_at_1
+
+    r = call(b, 'model_get', name='dupobj', index=target_index)
+    check('model_get with an explicit index returns that object',
+          r.get('x') == target_x and not r.get('objects'), r)
+
+    # unindexed write must be REFUSED (it would broadcast to both)
+    r = call(b, 'model_set', name='dupobj', properties={'x': 5e-7})
+    check('model_set refuses an ambiguous name', '_error' in r, r)
+    r = call(b, 'execute', code='?getnamed("dupobj","x",1)')
+    check('refused write changed nothing (index 1 intact)',
+          r.get('result') == x_at_1, r)
+    r = call(b, 'execute', code='?getnamed("dupobj","x",2)')
+    check('refused write changed nothing (index 2 intact)',
+          r.get('result') == x_at_2, r)
+
+    # indexed write touches exactly one
+    r = call(b, 'model_set', name='dupobj', index=target_index,
+             properties={'x': 5e-7})
+    check('indexed write succeeds', r.get('status') == 'ok', r)
+    r = call(b, 'execute',
+             code='?getnamed("dupobj","x",%d)' % target_index)
+    check('indexed write hit the addressed object',
+          r.get('result') == 5e-7, r)
+    r = call(b, 'execute',
+             code='?getnamed("dupobj","x",%d)' % other_index)
+    check('indexed write left the namesake alone',
+          r.get('result') == other_x, r)
+
+    # model_info must list both, not de-duplicate them away
+    r = call(b, 'model_info')
+    dups = [o for o in (r.get('objects') or [])
+            if o.get('short_name') == 'dupobj']
+    check('model_info lists both same-named objects', len(dups) == 2,
+          [o.get('name') for o in dups])
+    check('model_info marks the second occurrence',
+          any(o.get('duplicate_name') for o in dups), dups)
+
+    # indexed delete removes exactly one, leaving no scratch name behind
+    r = call(b, 'model_delete', name='dupobj', index=target_index)
+    check('model_delete with an index reports one remaining',
+          r.get('remaining_with_name') == 1, r)
+    r = call(b, 'execute', code='?getnamednumber("dupobj")')
+    check('one dupobj survives the indexed delete', r.get('result') == 1, r)
+    r = call(b, 'execute', code='?getnamednumber("mcp_tmp_dupobj")')
+    check('no scratch name left after indexed delete',
+          r.get('result') == 0, r)
+    r = call(b, 'execute', code='?getnamed("dupobj","x",1)')
+    check('the survivor is the object that was not deleted',
+          r.get('result') == other_x, r)
+
     try:
         call(b, 'session_close')
     except Exception:

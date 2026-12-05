@@ -267,10 +267,19 @@ SPECS = [
         name='model_get',
         module='model',
         description=(
-'Get full info for ONE named object: the curated geometry/material/scene\n'
+'Get full info for a named object: the curated geometry/material/scene\n'
         'properties, scripts (if group/::model), variables (if group/::model),\n'
-        'user-declared properties (model variables and group parameters), children\n'
-        '(if group).\n'
+        'user-declared properties (model variables and group parameters).\n'
+        '\n'
+        'A NAME IS NOT UNIQUE. Two objects can share one (two meshes named\n'
+        '"mesh"), and Lumerical then addresses them as (name, index), 1-based in\n'
+        'object-tree order. An unindexed read returns the SMALLEST value among\n'
+        'them, not the first — so this tool never guesses:\n'
+        '  * one object with that name -> flat result (unchanged shape),\n'
+        '  * several, no index given    -> {ambiguous: true, count, objects: [...]}\n'
+        '                                  with every object listed,\n'
+        '  * index=N                   -> exactly that object, flat result.\n'
+        'Re-read one of an ambiguous set with model_get(name=..., index=N).\n'
         '\n'
         'Set include_all_properties=true to also read every property name returned\n'
         'by getnamed(obj) — this mirrors the GUI Edit dialog but can be large.\n'
@@ -278,10 +287,15 @@ SPECS = [
         'Examples:\n'
         '  model_get(name="source_1")\n'
         '    -> {type: "Dipole", amplitude: 1.0, ...}\n'
+        '  model_get(name="mesh")            -> ambiguous + both meshes\n'
+        '  model_get(name="mesh", index=2)   -> just the second one\n'
         '  model_get(name="my_rect", include_all_properties=true)'
         ),
         schema={'type':'object','properties':{
         'name':{'type':'string','description':'Object name (required)'},
+        'index':{'type':'integer',
+            'description':'Which same-named object, 1-based in object-tree order '
+                          '(omit when the name is unique)'},
         'include_all_properties':{'type':'boolean',
             'description':'Read every getnamed(obj) property (default false)'}},
         'required':['name']},
@@ -311,6 +325,12 @@ SPECS = [
         '"gap2") instead of updating it, so declare each name once (setnamed\n'
         'updates an existing one).\n'
         '\n'
+        'A NAME SHARED BY SEVERAL OBJECTS IS REFUSED. An unindexed setnamed\n'
+        'applies to EVERY object with that name, so writing to an ambiguous name\n'
+        'without saying which is an error listing the candidates. Choose one:\n'
+        '  * index=N  -> write only the N-th (1-based, object-tree order),\n'
+        '  * all=true -> broadcast to every object with that name (explicit).\n'
+        '\n'
         'Examples:\n'
         '  model_set(name="my_rect", properties={"x span": 2e-6, "y span": 1e-6})\n'
         '  model_set(name="::model", properties={"gap": 200e-9})   -> model parameter\n'
@@ -318,14 +338,17 @@ SPECS = [
         '            property_types={"gap": "length"})             -> GUI length unit\n'
         '  model_set(name="::model", results=["T_spectrum", "R_spectrum"])\n'
         '            -> rows in the Analysis tab\'s Results table\n'
-        '\n'
-        'property_types maps a property to a type: 0/number, 1/text, 2/length,\n'
-        '3/time, 4/frequency, 5/material (default: text for strings, number\n'
-        'otherwise). Parameters declared on ::model are usable as sweep\n'
-        'parameters (parameter="::model::gap").'
+        '  model_set(name="mesh", index=2, properties={"dx": 1e-9})\n'
+        '  model_set(name="mesh", all=true, properties={"dx": 1e-9})'
         ),
         schema={'type':'object','properties':{
         'name':{'type':'string','description':'Object name'},
+        'index':{'type':'integer',
+            'description':'Which same-named object to write, 1-based in '
+                          'object-tree order (required when the name is shared)'},
+        'all':{'type':'boolean',
+            'description':'Write EVERY object with this name (explicit opt-in '
+                          'to the engine\'s broadcast behaviour)'},
         'properties':{'type':'object','description':'Dict of property=value pairs'},
         'property_types':{'type':'object','description':'Optional {property: type code or name} for newly declared properties'},
         'results':{'type':'array','items':{'type':'string'},
@@ -342,11 +365,27 @@ SPECS = [
         description=(
 'Delete an object from the model tree by name.\n'
         '\n'
-        'Example:\n'
-        '  model_delete(name="my_rect")'
+        'A NAME SHARED BY SEVERAL OBJECTS IS REFUSED: select(name) + delete()\n'
+        'removes EVERY object with that name, so an ambiguous name without a\n'
+        'choice is an error listing the candidates. Choose one:\n'
+        '  * index=N  -> delete only the N-th (1-based, object-tree order),\n'
+        '  * all=true -> delete every object with that name (explicit).\n'
+        'Deleting one of several works by renaming it out of the collision first\n'
+        '(the engine has no "delete the i-th object" primitive) and restores the\n'
+        'survivors\' name afterwards.\n'
+        '\n'
+        'Examples:\n'
+        '  model_delete(name="my_rect")\n'
+        '  model_delete(name="mesh", index=2)\n'
+        '  model_delete(name="mesh", all=true)'
         ),
         schema={'type':'object','properties':{
-        'name':{'type':'string','description':'Object name to delete'}},
+        'name':{'type':'string','description':'Object name to delete'},
+        'index':{'type':'integer',
+            'description':'Which same-named object to delete, 1-based in '
+                          'object-tree order'},
+        'all':{'type':'boolean',
+            'description':'Delete EVERY object with this name (explicit opt-in)'}},
         'required':['name']},
         destructive=True,
     ),

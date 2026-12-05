@@ -704,6 +704,11 @@ _LSF_BUILTINS = frozenset({
     # Control flow
     'for', 'while', 'if', 'else', 'elif', 'end', 'break', 'continue',
     'switch', 'case', 'select', 'selectall', 'groupscope',
+    # Selection / duplicate-name addressing.
+    # A name is not unique: objects are addressed as (name, index), so these
+    # count and narrow a selection. Verified live on v202.
+    'getnumber', 'getnamednumber', 'unselectall', 'shiftselect',
+    'selectpartial', 'shiftselectpartial', 'haveproperty', 'deleteall',
     # Core get/set
     'set', 'get', 'setnamed', 'getnamed',
     # Material

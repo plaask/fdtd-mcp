@@ -34,34 +34,77 @@
     "verified_against": "v202 - live engine probes 2026-11"
   },
   "getnamed": {
-    "signature": "getnamed(\"object_name\", \"property_name\")",
+    "signature": "getnamed(\"object_name\", \"property_name\") | getnamed(\"object_name\", \"property_name\", i)",
     "returns": "property value (type depends on property: float, string, array)",
     "valid_args": {
-      "object_name": "object path, e.g. '::model', 'source_1', 'DFT'",
-      "property_name": "property name, e.g. 'type', 'x', 'y', 'z', 'enabled', 'material', 'wavelength start'"
+      "object_name": "object path, e.g. '::model', 'source_1', 'DFT'; a group-qualified path like 'group::name' also works",
+      "property_name": "property name, e.g. 'type', 'x', 'y', 'z', 'enabled', 'material', 'wavelength start'",
+      "i": "OPTIONAL 1-based index selecting the i-th object with this name, in object-tree order"
     },
     "common_pitfalls": [
       "Property names have spaces (e.g. 'x span', 'wavelength start') — use exact casing",
       "getnamed only works for scalar/string properties; for datasets use getresult",
-      "Confirmed working for all 35+ properties in get_scene_info"
+      "A NAME IS NOT UNIQUE: two objects can share one (two meshes named 'mesh'), and getid() returns the SAME path string for both",
+      "WITHOUT the index argument, a duplicated name does NOT return 'the first one': verified live on v202, it returns the SMALLEST value among the same-named objects ('mesh' with z=7.5e-9 and 5e-10 returned 7.5e-9 only because that was the minimum, and getnamed('mesh','x span') returned 1.2e-7 rather than the first object's 3e-7)",
+      "Use getnamednumber('name') to learn whether a name is shared, then the 3-argument form to read a specific object"
     ],
     "category": "general",
-    "verified_against": "proven — used extensively in get_scene_info and get_parameters"
+    "verified_against": "v202 - live engine probes 2026-12 (index form verified: getnamed('mesh','z',1)=7.5e-9, i=2)=5e-10)"
+  },
+  "getnamednumber": {
+    "signature": "getnamednumber(\"object_name\")",
+    "returns": "number of objects with that name (0 when nothing matches)",
+    "valid_args": {
+      "object_name": "bare name ('mesh'), group-qualified ('sca::x1') or full path ('::model::sca::x1')"
+    },
+    "common_pitfalls": [
+      "This is the ONLY way to detect that a name is shared; getid() cannot, because it returns identical path strings for same-named objects",
+      "Returns 0 for a non-existent name rather than raising",
+      "Verified live on v202: getnamednumber('mesh')=2 for a project with two meshes; getnamednumber('npo')=1; getnamednumber('nonexistent_xyz')=0"
+    ],
+    "category": "general",
+    "verified_against": "v202 - live engine probes 2026-12"
+  },
+  "getnumber": {
+    "signature": "getnumber()",
+    "returns": "number of currently SELECTED objects",
+    "valid_args": {},
+    "common_pitfalls": [
+      "select('name') selects ALL same-named objects, so getnumber() returns 2 for a duplicated name",
+      "get(prop, i) with i=1..getnumber() is how a duplicate-name set is iterated safely",
+      "Verified live on v202: select('mesh'); getnumber() -> 2"
+    ],
+    "category": "general",
+    "verified_against": "v202 - live engine probes 2026-12"
+  },
+  "unselectall": {
+    "signature": "unselectall()",
+    "returns": "none (clears the selection)",
+    "valid_args": {},
+    "common_pitfalls": [
+      "Verified live on v202: getnumber() returns 0 after unselectall",
+      "Useful before a select()-based write so a stale selection is not added to"
+    ],
+    "category": "general",
+    "verified_against": "v202 - live engine probes 2026-12"
   },
   "setnamed": {
-    "signature": "setnamed(\"object_name\", \"property_name\", value)",
+    "signature": "setnamed(\"object_name\", \"property_name\", value) | setnamed(\"object_name\", \"property_name\", value, i)",
     "returns": "none",
     "valid_args": {
       "object_name": "object path",
       "property_name": "property name (may contain spaces)",
-      "value": "new value — number, string, or array"
+      "value": "new value — number, string, or array",
+      "i": "OPTIONAL 1-based index selecting the i-th object with this name"
     },
     "common_pitfalls": [
       "Does NOT work for script properties — use set() with 'setup script'/'analysis script' instead",
-      "Property names are case-sensitive and may contain spaces"
+      "Property names are case-sensitive and may contain spaces",
+      "WITHOUT the index argument a duplicated name is a BROADCAST WRITE: verified live on v202, setnamed('mesh','z',1e-9) changed BOTH meshes. Pass i to write exactly one",
+      "Uses the same smallest-value rule as getnamed for reads, so never read back a duplicated name without the index"
     ],
     "category": "general",
-    "verified_against": "proven — used in set_parameter"
+    "verified_against": "v202 - live engine probes 2026-12 (4-argument index form verified)"
   },
   "set": {
     "signature": "set(\"property_name\", value)",
@@ -366,11 +409,12 @@
     "valid_args": {},
     "common_pitfalls": [
       "delete() takes NO arguments — first call select('name') then delete()",
+      "select('name') selects EVERY object with that name, so delete() removes all of them: verified live on v202, two rectangles named 'zzp' both disappeared. To delete one of several, rename it out of the collision first with setnamed(name,'name',tmp,i), then delete, then rename the survivors back",
       "The execute tool handles delete(\"name\") automatically by wrapping select+delete",
       "In Lumerical script LSF: delete; — no parentheses"
     ],
     "category": "general",
-    "verified_against": "proven — special-cased in _cmd_execute"
+    "verified_against": "v202 - live engine probes 2026-12 (broadcast delete verified)"
   },
   "getsweepresult": {
     "signature": "getsweepresult(\"sweep_name\")",

@@ -71,6 +71,10 @@ class BridgeBase(object):
 
         Tries bare name first, then '::model::name' as fallback.
         Returns the resolved scoped name if found, or the original name.
+
+        NOTE: a name is NOT a unique key in Lumerical. This returns the name to
+        address, not "the" object; callers that mutate or must be precise use
+        _resolve_objects() to learn how many objects share it.
         """
         if '::' in name:
             return name  # already scoped
@@ -88,6 +92,121 @@ class BridgeBase(object):
         except Exception:
             pass
         return name  # fallback: return original, let caller handle error
+
+    def _count_named(self, name):
+        """Number of objects sharing this name.
+
+        Verified live on v202: getnamednumber("name") returns 0 for a name that
+        does not exist, 1 for a unique one, N for duplicates — and it works with
+        a group-qualified path ("sca::x1") and with a full path
+        ("::model::sca::x1"). Older engines without the command report 1 so they
+        keep their previous single-object behaviour instead of failing.
+        """
+        try:
+            raw = self._call_lsf('getnamednumber', name)
+        except Exception:
+            return 1
+        try:
+            return int(float(str(raw).strip() or 0))
+        except (TypeError, ValueError):
+            return 1
+
+    def _resolve_objects(self, name):
+        """Resolve a name to {name, count, ambiguous} — the name/index model.
+
+        Lumerical addresses objects as (name, index), not by a persistent id:
+        getid() returns path strings, and two objects sharing a name return the
+        SAME string, so the path cannot separate them. Index is 1-based in
+        object-tree order.
+
+        Unindexed reads return the SMALLEST value among same-named objects and
+        unindexed writes apply to ALL of them, so a caller that does not know
+        the count silently gets the wrong answer or a broadcast write.
+        """
+        resolved = self._resolve_name(name)
+        count = self._count_named(resolved)
+        if count == 0 and resolved != name:
+            # The fallback prefix may have produced a non-existent path.
+            count = self._count_named(name)
+            if count:
+                resolved = name
+        return {'name': resolved, 'count': count,
+                'ambiguous': count > 1}
+
+    def _read_named(self, name, prop, index=None):
+        """Read one property, addressing the index-th same-named object.
+
+        With index=None this is the plain getnamed (engine: "smallest value"
+        when same-named objects differ). With index it is the documented
+        three-argument form, which is the only way to read a specific one.
+        """
+        if index is None:
+            return self._call_lsf('getnamed', name, prop)
+        return self._call_lsf('getnamed', name, prop, int(index))
+
+    def _duplicate_summary(self, resolved, count, props, limit=10):
+        """Per-object fingerprints for an ambiguous name (for error messages).
+
+        Returns a list of {index, **props} so the caller can tell the objects
+        apart; unreadable properties are omitted rather than reported as null.
+        """
+        out = []
+        for i in range(1, min(count, limit) + 1):
+            entry = {'index': i}
+            for prop in props:
+                try:
+                    entry[prop] = self._sanitize(self._read_named(resolved, prop, i))
+                except Exception:
+                    pass
+            out.append(entry)
+        return out
+
+    def _select_one(self, name, index=None):
+        """Select a name and report how many objects share it.
+
+        `select("name")` selects ALL same-named objects (verified live on v202:
+        getnumber() then returns 2 for a duplicated name), and a following
+        get()/set() without an index acts on every one of them. Callers that
+        must touch a single object pass the same index to get()/set() — the
+        documented `get(prop, i)` / `set(prop, value, i)` forms, which address
+        the i-th SELECTED object and are the non-destructive way to narrow a
+        duplicate name. Only delete() needs renaming (see _cmd_model_delete).
+
+        Returns the number of objects that shared the name (1 when unique).
+        """
+        self._select_by_name(name)
+        count = self._count_named(name)
+        if index is not None:
+            index = int(index)
+            if count and not (1 <= index <= count):
+                raise BridgeError('"%s" has %d object(s); index must be 1..%d'
+                                  % (name, count, count))
+        return count
+
+    def _read_selected(self, prop, index=None):
+        """get() on the current selection, addressing the index-th object."""
+        if index is None:
+            return self._call_lsf('get', prop)
+        return self._call_lsf('get', prop, int(index))
+
+    def _write_selected(self, prop, value, index=None):
+        """set() on the current selection, addressing the index-th object."""
+        if index is None:
+            return self._call_lsf('set', prop, value)
+        return self._call_lsf('set', prop, value, int(index))
+
+    def _unique_temp_name(self, name):
+        """A name no object currently uses, derived from `name`."""
+        base = 'mcp_tmp_' + re.sub(r'[^A-Za-z0-9_]', '_', name.rsplit('::', 1)[-1])
+        cand = base
+        n = 0
+        while self._count_named(cand):
+            n += 1
+            cand = '%s_%d' % (base, n)
+            if n > 1000:
+                raise BridgeError('could not derive a free temporary name from '
+                                  '"%s"' % name)
+        return cand
 
     def _call_lsf(self, func_name, *args):
         """Unified Lumerical function call.
@@ -193,3 +312,4 @@ def _clean_imag(imag):
     if imag != imag or abs(imag) < 1e-290:
         return 0.0
     return imag
+

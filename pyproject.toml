@@ -17,10 +17,17 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Physics",
 ]
 
-dependencies = ["mcp"]
+# The `<2` upper bound is required, not cosmetic: the MCP Python SDK 2.x renamed
+# the server class (`Server` -> `MCPServer`) and replaced the `@app.list_tools()`
+# / `@app.call_tool()` decorators with constructor callbacks, so server.py fails
+# at import time on 2.x. `uv sync` resolves 2.3.0 without it. Drop the bound when
+# the 2.x migration lands.
+dependencies = ["mcp>=1.28,<2"]
 
 [project.optional-dependencies]
-dev = ["pytest"]
+# numpy is imported directly by tests/test_sanitize.py; without it the offline
+# suite fails to collect in a clean environment.
+dev = ["pytest", "numpy"]
 
 [project.scripts]
 fdtd-mcp = "fdtd_mcp.server:main"

@@ -4,95 +4,123 @@
 
 > [English](README.md)
 
-## 架构
+## 工作原理
 
 ```
-AI 助手 --MCP stdio--> server.py (系统 Python ≥3.10)
+AI 助手 --MCP stdio--> server.py
                             │ 子进程 stdin/stdout
-                         bridge.py (Lumerical 内置 Python 3.6.8)
+                         bridge.py（Lumerical 内置 Python 3.6.8）
                             │ lumapi
                          Lumerical FDTD 引擎
 ```
 
-双进程设计隔离了两个 Python 运行时的版本冲突：MCP 协议需要 Python ≥3.10，而 Lumerical 的 `lumapi` 只能在它自带的 Python 3.6.8 上运行。bridge 通过 stdin/stdout 以行分隔 JSON 与 server 通信。
+两个进程，因为 `lumapi` 只能在 Lumerical 自带的 Python 上运行。server 侧跑在 `uv` 提供的解释器上，bridge 跑在 Lumerical 的 3.6.8 上。两者都不需要你手工管理。
 
 ## 安装
 
-**前提：** Python ≥ 3.10，[Lumerical FDTD](https://www.ansys.com/products/optics/fdtd)
+**前提：** [uv](https://docs.astral.sh/uv/)、[Lumerical FDTD](https://www.ansys.com/products/optics/fdtd)、Windows。
 
-### 1. 安装包
-
-```bash
-git clone https://github.com/plaask/fdtd-mcp.git && cd fdtd-mcp
-pip install .
-```
-
-### 2. 注册到 Claude Code
-
-```bash
-python install.py
-```
-
-自动发现 Lumerical 安装路径并打印注册命令（含检测到的 `--lumerical-home`），执行后重启 Claude Code 即可。
-
-如果 `fdtd-mcp` 不在 PATH 上，把打印出的命令里的 `fdtd-mcp` 换成 `python -m fdtd_mcp.server`。
-
-### 如果自动发现失败
-
-Lumerical 装在非标准位置时，手动指定路径：
-
-**方式 A — 注册时直接指定：**
-
-```bash
-claude mcp add fdtd -- python -m fdtd_mcp.server --lumerical-home "C:/Program Files/Lumerical/v241"
-```
-
-**方式 B — 设一次环境变量，一劳永逸：**
+### 1. 安装 uv
 
 ```powershell
-[Environment]::SetEnvironmentVariable("LUMERICAL_HOME", "C:/Program Files/Lumerical/v241", "User")
-# 重启终端后直接注册
-claude mcp add fdtd -- python -m fdtd_mcp.server
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
 ```
 
-### 其他 MCP 客户端（Cursor、VS Code 等）
+确认它在 PATH 上：
 
-和 `claude mcp add` 等价的 JSON 配置。自动发现同样生效：
+```powershell
+where.exe uv
+# 例如 C:\Users\<你>\.local\bin\uv.exe
+```
+
+### 2. 克隆并同步依赖
+
+```bash
+git clone https://github.com/plaask/fdtd-mcp.git
+cd fdtd-mcp
+uv sync
+```
+
+这一步在仓库内生成 `.venv`，并装入 `uv.lock` 冻结的那套依赖。改 `.py` 文件在下次启动时生效 —— 只有改 `pyproject.toml` 的依赖才需要重新 `uv sync`。
+
+`uv sync` 会让 `.venv` 与 `uv.lock` 严格一致：手工装进 `.venv` 的包会被删掉，已存在的手工 `.venv` 会被接管。需要额外依赖时，在 `uv sync` 之后用 `uv pip install`。
+
+### 3. 启动 server
+
+所有客户端启动的都是这条命令：
+
+```
+<repo>/.venv/Scripts/python.exe    -m fdtd_mcp.server
+```
+
+它不需要 `PYTHONPATH`，也不需要 `cwd` —— editable 安装让 `fdtd_mcp` 从任意工作目录都能解析到源码树。
+
+### 4. 指定 Lumerical 路径
+
+显式指定路径。
+
+**方式 A —— 作为参数：**
+
+```
+<repo>/.venv/Scripts/python.exe    -m fdtd_mcp.server --lumerical-home "C:/Program Files/Lumerical/v241"
+```
+
+**方式 B —— 设一次环境变量：**
+
+```powershell
+setx LUMERICAL_HOME "C:/Program Files/Lumerical/v241"
+# 重启终端和客户端，之后可以省掉参数。
+```
+
+两者都不给时，服务器自己搜索安装位置（`--lumerical-home` > `LUMERICAL_HOME` > 自动发现，取最新）。搜索只覆盖这些布局：
+
+- `<C|D|E 盘>:\<Lumerical|Software|Program Files>\Lumerical\vNNN`，且版本目录下存在 `api/python/lumapi.py`。
+- 版本号按字符串比较，所以 `v241` 胜过 `v202` —— 但 `v9` 会胜过 `v10`，`v241` 会胜过 `v2024`。
+
+它**不覆盖**这些情况：Ansys 品牌目录（如 `...\Ansys Inc\v241\Lumerical`）、C/D/E 以外的盘、网络路径、不以 `v` 开头的版本目录。
+
+服务器不校验 `LUMERICAL_HOME`，所以写死一个失效的路径会静默短路自动发现，而不是回退到自动发现。
+
+### 客户端配置
+
+#### Claude Code
+
+```bash
+claude mcp add fdtd -- "<repo>/.venv/Scripts/python.exe" -m fdtd_mcp.server
+```
+
+或写进 `~/.claude.json`（或项目内的 `.mcp.json`）：
 
 ```json
 {
   "mcpServers": {
     "fdtd": {
-      "command": "python",
+      "command": "<repo>/.venv/Scripts/python.exe",
       "args": ["-m", "fdtd_mcp.server"]
     }
   }
 }
 ```
 
-自动发现失败时加上 `--lumerical-home`：
+JSON 里的 Windows 路径要用双反斜杠。
+
+#### 其他 MCP 客户端
+
+任何客户端最终都收同样三个键，外面套各自的外壳 —— 多数是 `mcpServers`：
 
 ```json
 {
-  "mcpServers": {
-    "fdtd": {
-      "command": "python",
-      "args": ["-m", "fdtd_mcp.server", "--lumerical-home", "C:/Program Files/Lumerical/v241"]
-    }
-  }
+  "command": "<repo>/.venv/Scripts/python.exe",
+  "args": ["-m", "fdtd_mcp.server"],
+  "env": { "LUMERICAL_HOME": "C:/Program Files/Lumerical/v241" }
 }
 ```
 
-### DeepSeek Harness（DSH）
+已经在 `args` 里给了 `--lumerical-home` 就省掉 `env`；自动发现能工作就两个都省。
 
-通过 DSH 官方插件 `@deepseek-ai/dsh-mcp-client`（随每个 `dsh` 安装自带）桥接本
-MCP 服务器，工具以 `mcp__fdtd__*` 形式供 DSH 调用（如 `mcp__fdtd__execute`、
-`mcp__fdtd__run`、`mcp__fdtd__model_add`，共 38 个）。
+#### DeepSeek Harness（DSH）
 
-**注册步骤：**
-
-1. 打开 DSH web profile 的用户补丁层 `$DSH_HOME/profiles/web/cordis.patch.yml`
-   （`$DSH_HOME` 默认是 `C:\Users\<你>\.dsh`），在顶层数组中追加：
+DSH 通过官方插件 `@deepseek-ai/dsh-mcp-client` 接入 MCP 服务器。把条目追加到 profile 补丁层 `$DSH_HOME/profiles/<name>/cordis.patch.yml` 的顶层数组（`$DSH_HOME` 默认是 `~/.dsh`）：
 
 ```yaml
 - insert:
@@ -101,65 +129,32 @@ MCP 服务器，工具以 `mcp__fdtd__*` 形式供 DSH 调用（如 `mcp__fdtd__
       config:
         serverName: fdtd
         transport: stdio
-        command: python   # ← 改成你的 Python ≥3.10（需装有 mcp 包）
+        command: '<repo>/.venv/Scripts/python.exe'
         args: ['-m', 'fdtd_mcp.server']
-        env:
-          PYTHONPATH: <repo>          # ← 改成你的仓库目录；若已 pip install . 可删掉
-        cwd: <repo>                   # ← 同上
-        failOnStartupError: false                  # Lumerical 未就绪时只跳过工具注册，不影响 GUI 启动
+        failOnStartupError: false   # 启动失败只跳过注册，不阻塞客户端启动
 ```
 
-2. **Lumerical 路径无需配置**：服务器自动发现（`--lumerical-home` 参数 >
-   `LUMERICAL_HOME` 环境变量 > 常见安装目录扫描，取最新版本）。非标准安装可把
-   `args` 改成 `['-m', 'fdtd_mcp.server', '--lumerical-home', '<你的路径>']`，
-   或直接设置 `LUMERICAL_HOME` 环境变量。注意不要给插件配置写死一个不存在的
-   `LUMERICAL_HOME`——服务器对它不做有效性检查，会短路自动发现。
-3. profile 补丁层会被 DSH 实时监视，一般**无需重启**；若工具未出现，重启
-   `dsh web`。
-4. 验证：`dsh web --dump-config`，确认输出中是否含 `mcp-fdtd` 行。
+如果 Lumerical 装在自动发现看不到的位置，加 `env: { LUMERICAL_HOME: '<路径>' }`，或往 `args` 追加 `'--lumerical-home', '<路径>'`。补丁层会被实时监视，一般无需重启；工具没出现就重启 `dsh web`，再用 `dsh web --dump-config` 核对。
 
-其他 profile（如 headless）把同一片段加进
-`$DSH_HOME/profiles/<name>/cordis.patch.yml`，或加到对所有 profile 生效的
-`$DSH_HOME/cordis.patch.yml` 即可。此集成与 Claude Code 的 `.mcp.json` 互不影响。
+这套配置与 Claude Code 的注册互相独立。
+
+### 故障排查
+
+| 症状 | 处理 |
+|---|---|
+| 客户端无法启动命令 | 用 `.venv` 的绝对路径；裸 `python` 可能解析到别的解释器或找不到 |
+| 服务器立刻退出、工具不出现 | 手工跑一遍 `<repo>/.venv/Scripts/python.exe -m fdtd_mcp.server`，看 stderr |
+| 报 `Lumerical FDTD installation not found` | 加 `--lumerical-home`，见第 4 步 |
+| 移动仓库后工具消失 | 注册命令里是绝对路径，改路径；或改用下面的可搬迁写法 |
+| `ModuleNotFoundError: mcp` | 用的是别的解释器，改用 `.venv` 的 python |
+
+可搬迁写法，仓库改名/移动后仍可用 —— 多一层 `uv` 父进程，但命令里没有绝对解释器路径：
+
+```
+uv run --frozen --directory <repo> python -m fdtd_mcp.server
+```
 
 ## 工具（38 个，8 个模块）
-
-```
-session (5)     session_open, session_new, session_close,
-                session_save, session_save_as
-
-model (8)       model_info, stack_report, import_add, model_add, model_get,
-                model_set, model_delete, model_script
-
-material (6)    material_add, material_get, material_set, material_delete,
-                material_exists, material_index
-
-attribute (1)   attribute_add
-
-sweep (6)       sweep_add, sweep_get, sweep_set, sweep_delete,
-                sweep_run, sweep_result
-
-result (4)      result_list, result_get, result_save, result_has
-
-engine (6)      run, execute, execute_file, reference_lookup, engine_status,
-                engine_cleanup
-
-library (2)     library_list, library_insert
-```
-
-`run` / `sweep_run` 在求解前会自动把未保存的工程存到临时路径，避免隐藏引擎被 Lumerical 不可见的"Save As"对话框堵住（临时路径不会冒充工程路径，`session_save()` 无参数时仍会提示未保存）。
-
-**v202 模型变量（参数）的创建方式**（已在真机验证）：`addvar`/`setvar`/`getvar` 在 v202 已被移除。正确做法是把 `::model` 选中后调用 `adduserprop("name", type_code, value)`（type_code 为整数：0=number, 1=text, 2=length, 3=time, 4=frequency, 5=material）；Analysis Group 用 `addanalysisprop`，Structure Group 用 `adduserprop`。`model_set` 已经自动完成这一步：
-
-```
-model_set(name="::model", properties={"gap": 200e-9})                 # 新建模型变量
-model_set(name="::model", properties={"gap": 200e-9},
-          property_types={"gap": "length"})                            # 指定 GUI 单位类型
-sweep_add(..., parameters=[{"name": "gap", "parameter": "::model::gap",
-                            "start": 100e-9, "stop": 300e-9, "points": 5}])
-```
-
-注意 `addsweepparameter` 不会校验参数路径是否存在——写错名字要等扫描运行时才报错，建议先 `model_get` 确认。
 
 | 模块 | 用途 | 工具 |
 |------|------|------|
@@ -172,18 +167,32 @@ sweep_add(..., parameters=[{"name": "gap", "parameter": "::model::gap",
 | **engine** | 直接操作引擎 | `run`, `execute`, `execute_file`, `reference_lookup`, `engine_status`, `engine_cleanup` |
 | **library** | Lumerical 对象库 | `library_list`, `library_insert` |
 
-新增能力（v202 实测）：
+### model_add 类型
 
-* `attribute_add` 创建 GUI Attributes 组的 5 种 grid attribute（LC orientation / permittivity rotation / matrix transform / np density / temperature）。
-* `model_add` 新增 `port`、`mode_expansion`、`container_group`、`custom`、`planar_solid`、`stack`、`layer_builder`；`port` 需要先有 FDTD 区域。
-* `material_index` 按 xx/yy/zz 采样各向异性材料；`material_set` 的 `sampled 3d data` 4 列是 `[f, eps_xx, eps_yy, eps_zz]`（频率 Hz + 复介电常数，不是 n/k）。
-* `stack_report` 按 z 排序并标出重叠、间隙、薄层、超出 FDTD z 范围、填满横向 PML 的结构。
-* `import_add` 支持 GDSII（`gdsimport`）、STL（`stlimport`）和 surface/binary/nk（`addimport` + `importsurface`/`importbinary`/`importnk`）；STEP 需要更新版本，Image 在 v202 只能走 GUI。
-* `sweep_set` 会检查 `setsweep` 的 0/1 返回值；未知属性（如 `solver`）报 `status: error`，不再静默成功。
+| type | Lumerical 命令 | 分类 |
+|------|----------------|------|
+| `rectangle`, `circle`, `ring`, `polygon`, `sphere`, `pyramid`, `triangle`, `waveguide` | `addrect`, `addcircle`, ... | 几何 |
+| `fdtd` | `addfdtd` | 求解区域 |
+| `mesh` | `addmesh` | 网格 |
+| `dipole`, `tfsf`, `plane`, `gaussian`, `mode_source` | `adddipole`, `addtfsf`, ... | 光源 |
+| `power_monitor`, `dft_monitor`, `index_monitor`, `field_monitor`, `movie_monitor` | `addpower`, `addindex`, `addmovie` —— v202 上所有频域监视器都是 `addpower` 对象（`addfield`/`adddftmonitor` 不存在） | 监视器 |
+| `structure_group`, `analysis_group` | `addstructuregroup`, `addanalysisgroup` | 组 |
 
-### 对象库（结构组 / 分析组）
+`model_add` 另外能建 `port`、`mode_expansion`、`container_group`、`custom`、`planar_solid`、`stack` 和 `layer_builder`；`port` 需要先有 FDTD 区域。
 
-`model_add` 只能建**空**组。安装自带的现成库元素共 129 个（`<LUMERICAL_HOME>/Resources/fdtd-library`，96 个 `Structures` + 33 个 `Analysis`）用 `library_insert` 插入，它封装了 Lumerical 的 `addobject("<catalog id>")`：把库元素的 `.fsp` 拷进来并**重跑其 setup 脚本**，所以库里的分析组插进来时监视器已经建好、analysis script 也完整。
+### 可以依赖的行为
+
+- **重名一律拒绝。** 两个对象可以同名，所以不带 `index` 或 `all` 的写操作会直接报错并列出候选，而不是同时改动两个。
+- **短名可解析。** `model_get("FDTD")` 无需 `::model::` 前缀。
+- **`result_get` 必须给 `fields`。** 先用 `result_list` 探查，再只取需要的字段。
+- **`model_set` 会声明不存在的属性。** 尚不存在的属性会被创建而不是被拒绝。重复声明已有名字会生成带后缀的副本（`gap` → `gap2`），所以声明一次，之后更新。
+- **失败从不静默。** 写操作返回 `status: ok | partial | error` 和逐项的原因表；未知参数在与引擎通信之前就被拒绝。
+- **`run` 和 `sweep_run` 求解前先保存。** 未保存的工程会先写到临时路径，隐藏引擎因此不会卡在 Lumerical 不可见的 "Save As" 对话框上。该路径在 `saved_to` 里报告，绝不冒充工程路径 —— `session_save()` 无参数时仍会提示工程未保存。
+- **`model_set` 处理 v202 的模型参数。** 旧的 `addvar`/`setvar`/`getvar` 命令在 v202 不存在，`model_set` 走的是受支持的路径，包括用 `property_types` 指定 GUI 单位类型。
+
+### 对象库
+
+`model_add` 只能建**空**组。现成的库元素共 129 个，位于 `<LUMERICAL_HOME>/Resources/fdtd-library`（96 个 `Structures` + 33 个 `Analysis`），用 `library_insert` 插入，它封装了 Lumerical 的 `addobject("<catalog id>")`。库元素的 `.fsp` 会被拷进来并重跑其 setup 脚本，所以库里的分析组插进来时监视器已经建好、analysis script 也完整。
 
 ```
 library_list(type="Analysis")            → 33 个分析组（含分类）
@@ -193,26 +202,25 @@ library_insert(name="Qanalysis")         → Analysis Group "Qanalysis" + 监视
 library_insert(name="ring_resonator")    → Structure Group "ring resonator" + 8 个波导
 ```
 
-id 就是 catalog 里的 id；插入后的对象沿用库元素自带名字（**含空格**，如 `"ring resonator"`）。真机实测：部分库元素本身就是基本体（如 `sphere`）；**未知 id 在引擎里是静默无效**的，所以 `library_insert` 会先按 `catalog.xml` 校验 id，再逐个核验对象确实存在（被引擎回滚时直接报错，而不是回 `ok`）。
+id 就是 catalog 里的 id，插入后的对象沿用库元素自带名字（**含空格**，如 `"ring resonator"`）。部分库元素本身就是基本体（如 `sphere`）。未知 id 在引擎里是静默无效的，所以 `library_insert` 先按 catalog 校验 id，再核验插入后实际存在哪些对象；被引擎回滚时直接报错，而不是回 `ok`。
 
-### 引擎进程卫生
+### 引擎进程
 
-`lumapi.FDTD()` 把 `fdtd-solutions.exe` 生成为**桥进程的子进程**，而 Windows 不会因父进程死亡回收子进程——于是每次崩溃、超时或 MCP server 回收都会留下一个看不见的引擎，占着一个 ANSYS license seat 和几百 MB。现在引擎 pid 会被记录并加入 kill-on-close 的 job object（桥被强杀也会带走引擎），桥在 EOF 路径上主动关会话，上一代 server 留下的僵尸引擎在启动时清扫。分类是安全规则：
+`lumapi.FDTD()` 把 `fdtd-solutions.exe` 起成桥的子进程，而 Windows 从不回收子进程。残留的引擎会占着一个 ANSYS license seat，且再也无法重新附着。区分三类：
 
 | 类别 | 含义 | 处理 |
 |------|------|------|
 | `owned` / `bridge` | 本会话的引擎 | 关闭/重启会话时释放 |
-| `orphan` | 父进程已消失——再也无法访问 | **可安全杀掉**，启动时自动清扫 |
+| `orphan` | 父进程已消失，再也无法访问 | **可安全杀掉**，自动清扫 |
 | `foreign` | 其他活着的客户端（如你开的 Lumerical GUI） | **绝不触碰** |
 
 ```
-engine_status()                          → engine_processes: owned/orphan/foreign +
-                                           stale_code（桥是否还在跑旧代码）
+engine_status()                          → engine_processes、install_version、最近调用
 engine_cleanup(dry_run=true)             → 先看会杀谁
-engine_cleanup(restart_bridge=true)      → 引擎卡死时换新桥+新引擎
+engine_cleanup(restart_bridge=true)      → 引擎卡死时换新桥 + 新引擎
 ```
 
-设 `FDTD_MCP_ORPHAN_SWEEP=0` 可关闭启动清扫。
+设 `FDTD_MCP_ORPHAN_SWEEP=0` 可关闭启动时的自动清扫。
 
 ## 使用示例
 
@@ -220,9 +228,9 @@ engine_cleanup(restart_bridge=true)      → 引擎卡死时换新桥+新引擎
 
 ```
 session_open("D:/project/my_sim.fsp")
-model_info()                          → 对象、材料、变量、FDTD 摘要（单次自省，防跳步）
-model_get("FDTD")                     → FDTD 区域完整属性
-model_script("::model", action="get") → setup + analysis 脚本
+model_info()                           → 对象、材料、变量、FDTD 摘要（单次自省）
+model_get("FDTD")                      → FDTD 区域完整属性
+model_script("::model", action="get")  → setup + analysis 脚本
 ```
 
 ### 从零搭建
@@ -230,155 +238,117 @@ model_script("::model", action="get") → setup + analysis 脚本
 ```
 session_new(dimension="3D", x_span=2e-6, y_span=2e-6, mesh_accuracy=4)
 
+# 添加对象
 model_add(type="fdtd")
 model_add(type="rectangle", name="substrate",
           properties={"x span": 2e-6, "y span": 2e-6, "z span": 200e-9})
 model_add(type="dipole", name="source_1")
 
-model_set(name="substrate", properties={"material": "Si (Silicon) - Palik"})
-model_set(name="source_1", properties={"x": 0, "y": 0, "z": 100e-9})
-session_save(path="new_sim.fsp")
+# 设置属性
+model_set("substrate", {"material": "Si (Silicon) - Palik"})
+model_set("source_1", {"x": 0, "y": 0, "z": 100e-9, "wavelength start": 500e-9})
+session_save("new_sim.fsp")
 ```
 
 ### 自定义材料
 
 ```
-material_add(type="Sampled 3D data")                 → {name: "material_1"}
-material_set(name="material_1", property="name", value="PA_RCP")
+material_add(type="Sampled 3D data")                      → {name: "<自动生成的名字>"}
+material_set(name="<该名字>", property="name", value="PA_RCP")
 # 2 列 = [f(Hz), eps]（各向同性）；4 列 = [f, eps_xx, eps_yy, eps_zz]
 # eps = n^2，复介电常数可以写成 [re, im]
-material_set(name="material_1", property="sampled 3d data",
+material_set(name="PA_RCP", property="sampled 3d data",
              value=[[3e14, [4.0, 0.0]], [4e14, [4.1, 0.05]]])
-material_set(name="material_1", property="mesh order", value=2)
+material_set(name="PA_RCP", property="mesh order", value=2)
+
+# 赋给对象
 model_set(name="substrate", properties={"material": "PA_RCP"})
 
 # importnk() 作用于 import 对象，不是材料；材料数据用上面的 set 写入
 ```
 
+`material_index` 按 xx/yy/zz 分量采样。`sampled 3d data` 的 4 列是 `[f, eps_xx, eps_yy, eps_zz]` —— 频率（Hz）加复介电常数，不是 n/k。
+
 ### 结构组与分析组
 
 ```
+# 带脚本的结构组
 model_add(type="structure_group", name="dbr_stack")
-model_script(name="dbr_stack", action="set", script_type="script",
-             content="addrect(); set('name', 'layer'); set('x span', 2e-6);")
+model_set("dbr_stack", {"x": 0, "y": 0})
+model_script("dbr_stack", action="set", script_type="script",
+  content="addrect(); set('name', 'layer'); set('x span', 2e-6);")
 
+# 分析组
 model_add(type="analysis_group", name="transmission_calc")
-model_script(name="transmission_calc", action="set", script_type="analysis",
-             content="T = transmission('monitor');")
+model_script("transmission_calc", action="set", script_type="setup",
+  content="addpower(); set('name', 'monitor');")
+model_script("transmission_calc", action="set", script_type="analysis",
+  content="T = transmission('monitor');")
 ```
+
+脚本属性名按对象类型区分：`::model` 和 Analysis Group 有 `setup script` / `analysis script`；Structure Group 只有一个 `script`。
 
 ### 运行取结果
 
 ```
 run()
-result_has(monitor="DFT")              → 安全存在性检查，取数据前先调用
-result_list(monitor="DFT")             → 发现可用数据集
-result_get(monitor="DFT", data="E",
-           fields=["Ex","Ey","f"])    → 指定字段（fields 必填）
-result_save(monitor="DFT", data="E", output="C:/data/fields.mat")
-                                       → 完整导出 .mat
+result_has("monitor")                  → 取数据前先做存在性检查
+result_list("monitor")                 → 发现可用数据集
+result_get("monitor", data="E",
+  fields=["Ex", "Ey", "f"])           → 取指定字段（fields 必填）
+result_save("monitor", data="E",
+  output="C:/data/fields.mat")        → 导出 .mat 文件
 ```
+
+`run` 同时返回引擎日志诊断：是否发散、是否提前终止、autoshutoff 步数与次数，以及最后 20 行日志。
 
 ### 参数扫描
 
 ```
 sweep_add(type=0, name="thickness_sweep",
-  parameters=[{"name":"t","parameter":"::model::substrate::z span",
-               "start":50e-9,"stop":300e-9,"points":6}],
-  results=[{"name":"T","result":"::model::monitor::T"}])
+  parameters=[{"name": "t", "parameter": "::model::substrate::z span",
+               "start": 50e-9, "stop": 300e-9, "points": 6}],
+  results=[{"name": "T", "result": "::model::monitor::T"}])
 sweep_run(name="thickness_sweep")
 sweep_result(name="thickness_sweep", result="T")
 ```
 
-### 抗幻觉工作流
+参数路径不会在传入时校验，要等扫描运行时才报错，先 `model_get` 确认目标。`sweep_set` 检查引擎返回值，所以未知属性（如 `solver`）返回 `status: error`，而不是静默成功。
 
-大模型对 Lumerical FDTD 的训练语料稀缺，容易臆造函数名、对象类型和变量名。以下工具帮助解决：
+### 层叠结构
+
+`stack_report` 按 z 排序对象并报告厚度、材料与 mesh order，标出重叠层、间隙、亚纳米层、超出 FDTD z 范围的层，以及填满横向 PML 的结构。
+
+### 核对 Lumerical API 名称
+
+模型对 Lumerical FDTD 的训练语料稀少，所以服务器内置一份已验证的 API 签名参考：
 
 ```
 reference_lookup(list_only=true)       → 写脚本前确认函数名是否存在
-                                         （内置 32 条常用 API 签名库）
 reference_lookup(name="addrect")       → 查看签名与陷阱
 execute("?getnamed('FDTD', 'dimension')")  → ?expr 捕获返回值
-
-model_info()                           → 对象、GUI 模型变量、材料清单一次拿全
-model_get("source_1")                  → 显式类型 + source_kind 判别器
-
-脚本扫描                               → execute() 和 model_script(action="set")
-                                         对无法识别的函数名返回非阻塞警告
 ```
 
-### 诊断：「我改的代码到底生效了没？」
+`execute()` 和 `model_script(action="set")` 会对无法识别的函数名返回非阻塞警告，所以臆造出来的调用在到达引擎之前就会暴露。
+
+### 诊断
 
 ```
 engine_status()
-  → {bridge_code_id, disk_code_id, stale_code, project_path, autosave_path,
-     session_generation, engine: {install_version, verified_against},
-     recent_calls: [...], server: {server_code_id, tool_count, ...}}
+  → {project_path, autosave_path, session_generation, engine_processes,
+     engine: {install_version, verified_against}, recent_calls: [...], ...}
 ```
 
-`stale_code: true` 表示正在运行的桥进程还是旧代码——桥侧改动（`bridge.py`、
-`handlers/`、`engine/`）必须等该进程重启才会生效。这个工具在没打开工程时也能调用，
-并返回最近 50 次调用（方法、耗时、错误）。
-
-## 文件结构
-
-```
-fdtd-mcp/
-├── README.md          # English
-├── README_zh.md       # 中文
-├── LICENSE
-├── pyproject.toml
-├── install.py
-├── fdtd_mcp/
-│   ├── __init__.py
-│   ├── discovery.py   # Lumerical 路径自动发现
-│   ├── toolspec.py    # 声明式工具目录（schema/描述/注解/默认值/超时类别）
-│   ├── dispatch.json  # 工具名 -> bridge handler 的唯一映射表
-│   ├── bridge.py      # JSON-RPC 桥接外壳（Lumerical Python 3.6.8）
-│   ├── engine/        # 桥侧基础设施（Python 3.6.8）
-│   │   ├── constants.py      # 上限、LSF 事实、run() 正则
-│   │   ├── errors.py         # BridgeError 统一错误通道
-│   │   ├── lsf.py            # 引号转义、临时变量、?expr 解析
-│   │   ├── capabilities.py   # 实测引擎能力表 + 代码指纹
-│   │   ├── proctree.py       # 引擎进程账本（owned/orphan/foreign、job object、
-│   │   │                     #   TerminateProcess 强杀）
-│   │   ├── library.py        # 对象库目录（Resources/fdtd-library）
-│   │   └── base.py           # 共享 mix-in（_call_lsf / 清洗 / 名称解析）
-│   ├── handlers/      # 按模块拆分的处理器：session/model/material/attribute/
-│   │                  #   sweep/result/library/engine_tools
-│   ├── server.py      # MCP 服务器（系统 Python）
-│   └── cheatsheet/
-│       └── lumapi_ref.json  # Lumerical API 参考（每条带 verified_against）
-└── tests/
-    ├── test_*.py            # 基于 fake engine 的 pytest（无需 Lumerical）
-    ├── test_capability_guard.py  # 代码 / 能力表 / 白名单 一致性
-    ├── test_toolspec.py     # 声明式工具目录自洽性
-    ├── test_proctree.py     # 哪些引擎进程允许被杀（foreign 绝不误杀）
-    ├── test_engine_reaping.py    # 会话切换/退出不留孤儿引擎
-    ├── test_library.py      # 对象库目录与插入（fake 与真机布局一致）
-    ├── run_bridge_live.py   # 真机冒烟（需要许可）
-    ├── live_orphan_check.py # 真机：EOF / 硬杀 / 正常关闭都不留引擎
-    └── test_live_smoke.py   # 上面脚本的 pytest 包装（FDTD_MCP_LIVE=1）
-```
-
-## 测试
-
-```
-python -m pytest tests -q                                        # 离线套件（fake engine）
-$env:FDTD_MCP_LIVE=1; python -m pytest tests/test_live_smoke.py  # 真机冒烟
-"%LUMERICAL_HOME%\python-3.6.8-embed-amd64\python.exe" tests/run_bridge_live.py
-```
-
-## 改动何时生效
-
-| 改了什么 | 何时生效 |
-|---|---|
-| `handlers/*`、`engine/*`、`bridge.py` | **桥进程**重启后（超时/崩溃后被自动重启，或 MCP server 重启）。`engine_status()` 的 `stale_code` 可直接判断 |
-| `server.py`、`toolspec.py`、`dispatch.json`、`cheatsheet/*.json` | **MCP server 进程**重启后（重载 DSH patch 层，或重启 `dsh web`） |
-| `tests/*`、`README*` | 立即 |
+`engine_status` 在没打开工程时也能调用。它报告当前管理的引擎进程、驱动的 Lumerical 版本，以及最近 50 次调用（方法、耗时、错误）—— 足以在不翻日志的情况下区分"引擎卡死"和"参数写错"。
 
 ## 依赖
 
-- Python ≥ 3.10
+- [`uv`](https://docs.astral.sh/uv/) —— 由它按 `.python-version`（3.12）提供解释器，无需系统 Python
 - Lumerical FDTD（v202 或更高）
-- `mcp`
+- `mcp>=1.28,<2` —— 上界是刻意的：MCP Python SDK 2.x 换掉了 `@app.list_tools()` / `@app.call_tool()` 装饰器，`server.py` 在其上导入即失败。可用组合由 `uv.lock` 冻结
+
+## 超时
+
+`run`、`sweep_run`、`execute`、`execute_file` 会阻塞到引擎完成。默认**没有超时**，所以合理的长仿真不会被中途掐断。需要给某次调用加上限（例如防止卡死的引擎冻结会话）时，设环境变量 `FDTD_MCP_CALL_TIMEOUT`（秒），或给单次调用传 `timeout=<秒>`。超时后桥会被杀掉，下次调用时自动重启；这会丢弃引擎内存里未保存的状态，所以跑长仿真前先保存工程。下一次调用会收到提示。
+
+引擎启动（`session_open`、`session_new`、`session_close`）另有一个上限 —— `FDTD_MCP_LAUNCH_TIMEOUT`，默认 300 秒 —— 让卡死的启动报出可诊断的错误，而不是把会话挂住几分钟。

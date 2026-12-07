@@ -4,96 +4,141 @@ MCP server for [Lumerical FDTD](https://www.ansys.com/products/optics/fdtd) auto
 
 > [中文说明](README_zh.md)
 
-## Architecture
+## How it works
 
 ```
-AI Assistant --MCP stdio--> server.py (system Python ≥3.10)
+AI Assistant --MCP stdio--> server.py
                                 │ subprocess stdin/stdout
-                             bridge.py (Lumerical embed Python 3.6.8)
+                             bridge.py (Lumerical's bundled Python 3.6.8)
                                 │ lumapi
                              Lumerical FDTD engine
 ```
 
-The dual-process design isolates the MCP protocol (which needs modern Python) from the Lumerical API (which only runs on the bundled Python 3.6.8). The bridge communicates via line-delimited JSON over stdin/stdout.
+Two processes, because `lumapi` only runs on the Python that ships with Lumerical.
+The server side runs on the interpreter `uv` provides; the bridge runs on
+Lumerical's own 3.6.8. You do not manage either one by hand.
 
 ## Installation
 
-**Prerequisites:** Python ≥ 3.10, [Lumerical FDTD](https://www.ansys.com/products/optics/fdtd)
+**Prerequisites:** [uv](https://docs.astral.sh/uv/), [Lumerical FDTD](https://www.ansys.com/products/optics/fdtd), Windows.
 
-### 1. Install the package
-
-```bash
-git clone https://github.com/plaask/fdtd-mcp.git && cd fdtd-mcp
-pip install .
-```
-
-### 2. Register with Claude Code
-
-```bash
-python install.py
-```
-
-This auto-detects your Lumerical installation and prints the registration command (which includes the detected `--lumerical-home`). Run the printed command, restart Claude Code, done.
-
-If `fdtd-mcp` is not on your PATH, replace it with `python -m fdtd_mcp.server` in the printed command.
-
-### If auto-detection fails
-
-If Lumerical is installed at a non-standard location, specify the path manually:
-
-**Option A — pass it in the registration command:**
-
-```bash
-claude mcp add fdtd -- python -m fdtd_mcp.server --lumerical-home "C:/Program Files/Lumerical/v241"
-```
-
-**Option B — set the env var once:**
+### 1. Install uv
 
 ```powershell
-[Environment]::SetEnvironmentVariable("LUMERICAL_HOME", "C:/Program Files/Lumerical/v241", "User")
-# Restart the terminal, then just:
-claude mcp add fdtd -- python -m fdtd_mcp.server
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
 ```
 
-### Other MCP clients (Cursor, VS Code, etc.)
+Confirm it is on your PATH:
 
-The JSON equivalent of `claude mcp add`. Auto-detection works here too:
+```powershell
+where.exe uv
+# e.g. C:\Users\<you>\.local\bin\uv.exe
+```
+
+### 2. Clone and sync
+
+```bash
+git clone https://github.com/plaask/fdtd-mcp.git
+cd fdtd-mcp
+uv sync
+```
+
+This creates `.venv` in the repository and installs the dependency set frozen in
+`uv.lock`. Change a `.py` file and it takes effect on the next start — only a
+change to `pyproject.toml` dependencies needs another `uv sync`.
+
+`uv sync` makes `.venv` match `uv.lock` exactly: a package installed into it by
+hand is removed, and an existing hand-made `.venv` is taken over. Install extra
+packages with `uv pip install` after `uv sync`.
+
+### 3. Start the server
+
+This is the command every client launches:
+
+```
+<repo>/.venv/Scripts/python.exe    -m fdtd_mcp.server
+```
+
+It needs no `PYTHONPATH` and no `cwd` — the editable install resolves `fdtd_mcp`
+to the source tree from any working directory.
+
+### 4. Point it at Lumerical
+
+Set the path explicitly.
+
+**Option A — as an argument:**
+
+```
+<repo>/.venv/Scripts/python.exe    -m fdtd_mcp.server --lumerical-home "C:/Program Files/Lumerical/v241"
+```
+
+**Option B — once, as an environment variable:**
+
+```powershell
+setx LUMERICAL_HOME "C:/Program Files/Lumerical/v241"
+# Restart the terminal and the client, then drop the argument.
+```
+
+With neither, the server searches for the installation itself
+(`--lumerical-home` > `LUMERICAL_HOME` > auto-detect, newest first). The search
+covers these layouts only:
+
+- `<C|D|E>:\<Lumerical|Software|Program Files>\Lumerical\vNNN`, where the version
+  directory contains `api/python/lumapi.py`.
+- Version selection is lexicographic, so `v241` beats `v202` — but `v9` beats
+  `v10` and `v241` beats `v2024`.
+
+It does **not** cover an Ansys-branded root such as
+`...\Ansys Inc\v241\Lumerical`, a drive other than C, D or E, a network share, or
+a version directory not starting with `v`.
+
+The server does not validate `LUMERICAL_HOME`, so a stale value silently
+short-circuits the auto-detection instead of falling back to it.
+
+### Client configuration
+
+#### Claude Code
+
+```bash
+claude mcp add fdtd -- "<repo>/.venv/Scripts/python.exe" -m fdtd_mcp.server
+```
+
+Or the JSON form in `~/.claude.json` (or a project `.mcp.json`):
 
 ```json
 {
   "mcpServers": {
     "fdtd": {
-      "command": "python",
+      "command": "<repo>/.venv/Scripts/python.exe",
       "args": ["-m", "fdtd_mcp.server"]
     }
   }
 }
 ```
 
-If auto-detection fails, add the `--lumerical-home` argument:
+Use double backslashes for Windows paths inside JSON.
+
+#### Other MCP clients
+
+Every client takes the same three keys; wrap them in the client's own container —
+`mcpServers` for most:
 
 ```json
 {
-  "mcpServers": {
-    "fdtd": {
-      "command": "python",
-      "args": ["-m", "fdtd_mcp.server", "--lumerical-home", "C:/Program Files/Lumerical/v241"]
-    }
-  }
+  "command": "<repo>/.venv/Scripts/python.exe",
+  "args": ["-m", "fdtd_mcp.server"],
+  "env": { "LUMERICAL_HOME": "C:/Program Files/Lumerical/v241" }
 }
 ```
 
-### DeepSeek Harness (DSH)
+Leave out `env` when you pass `--lumerical-home` in `args`; leave out both if
+auto-detection works on your machine.
 
-The MCP server is bridged into DSH through its official plugin
-`@deepseek-ai/dsh-mcp-client` (ships with every `dsh` install). Tools are exposed
-to DSH as `mcp__fdtd__*` (e.g. `mcp__fdtd__execute`, `mcp__fdtd__run`,
-`mcp__fdtd__model_add`; 38 tools total).
+#### DeepSeek Harness (DSH)
 
-**Registration steps:**
-
-1. Open the web profile's user patch layer `$DSH_HOME/profiles/web/cordis.patch.yml`
-   (`$DSH_HOME` defaults to `C:\Users\<you>\.dsh`) and append to the top-level array:
+DSH reaches MCP servers through its plugin `@deepseek-ai/dsh-mcp-client`. Append
+the entry to the top-level array of the profile's patch layer,
+`$DSH_HOME/profiles/<name>/cordis.patch.yml` (`$DSH_HOME` defaults to `~/.dsh`):
 
 ```yaml
 - insert:
@@ -102,109 +147,36 @@ to DSH as `mcp__fdtd__*` (e.g. `mcp__fdtd__execute`, `mcp__fdtd__run`,
       config:
         serverName: fdtd
         transport: stdio
-        command: python   # ← your Python ≥3.10 (with the mcp package)
+        command: '<repo>/.venv/Scripts/python.exe'
         args: ['-m', 'fdtd_mcp.server']
-        env:
-          PYTHONPATH: <repo>          # ← your checkout; can be removed after pip install .
-        cwd: <repo>                   # ← same
-        failOnStartupError: false                  # skip tool registration, never block GUI boot
+        failOnStartupError: false   # skip registration, never block the client boot
 ```
 
-2. **No Lumerical path configuration needed**: the server auto-detects it
-   (`--lumerical-home` arg > `LUMERICAL_HOME` env var > scanning common install
-   directories, newest version wins). For non-standard installs, change `args` to
-   `['-m', 'fdtd_mcp.server', '--lumerical-home', '<your-path>']` or set the
-   `LUMERICAL_HOME` environment variable. Do NOT hardcode a nonexistent
-   `LUMERICAL_HOME` in the plugin config — the server trusts it without
-   validation and auto-detection would be short-circuited.
-3. The profile patch layer is watched live by DSH, so a restart is usually **not
-   needed**; if the tools do not appear, restart `dsh web`.
-4. Verify with `dsh web --dump-config` — the output should contain the `mcp-fdtd` row.
+Add `env: { LUMERICAL_HOME: '<path>' }` or append `'--lumerical-home', '<path>'`
+to `args` if Lumerical is installed where auto-detection cannot see it. The patch
+layer is watched live, so a restart is usually unnecessary; if the tools do not
+appear, restart `dsh web` and verify with `dsh web --dump-config`.
 
-For other profiles (e.g. headless), add the same snippet to
-`$DSH_HOME/profiles/<name>/cordis.patch.yml`, or to the home-level
-`$DSH_HOME/cordis.patch.yml` which applies to every profile. This integration does
-not affect the Claude Code `.mcp.json` registration.
+This integration and the Claude Code registration are independent.
+
+### Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| Client cannot spawn the command | Use the absolute `.venv` path; bare `python` may resolve to a different interpreter or none |
+| Server exits immediately, no tools appear | Run `<repo>/.venv/Scripts/python.exe -m fdtd_mcp.server` by hand and read stderr |
+| `Lumerical FDTD installation not found` | Pass `--lumerical-home` — see step 4 |
+| Tools disappear after moving the repository | The registered command holds an absolute path; update it, or use the portable form below |
+| `ModuleNotFoundError: mcp` | Another interpreter is running; use `.venv`'s python |
+
+Portable form that survives moving the repository — one extra `uv` parent process,
+but no absolute interpreter path:
+
+```
+uv run --frozen --directory <repo> python -m fdtd_mcp.server
+```
 
 ## Tools (38 tools, 8 modules)
-
-```
-session (5)     session_open, session_new, session_close,
-                session_save, session_save_as
-
-model (8)       model_info, stack_report, import_add, model_add, model_get,
-                model_set, model_delete, model_script
-
-material (6)    material_add, material_get, material_set, material_delete,
-                material_exists, material_index
-
-attribute (1)   attribute_add
-
-sweep (6)       sweep_add, sweep_get, sweep_set, sweep_delete,
-                sweep_run, sweep_result
-
-result (4)      result_list, result_get, result_save, result_has
-
-engine (6)      run, execute, execute_file, reference_lookup, engine_status,
-                engine_cleanup
-
-library (2)     library_list, library_insert
-```
-
-New in this pass (verified against v202):
-
-* `attribute_add` creates the five GUI Attributes grid attributes (LC orientation,
-  permittivity rotation, matrix transform, np density, temperature).
-* `model_add` adds `port`, `mode_expansion`, `container_group`, `custom`,
-  `planar_solid`, `stack`, `layer_builder`; a port needs an FDTD region first.
-* `material_index` samples xx/yy/zz; for `sampled 3d data`, 4 columns are
-  `[f, eps_xx, eps_yy, eps_zz]` (frequency in Hz plus complex permittivity —
-  not n/k).
-* `stack_report` sorts layers by z and flags overlaps, gaps, sub-nm layers,
-  layers outside the FDTD z range, and structures filling the transverse PML.
-* `import_add` supports GDSII (`gdsimport`), STL (`stlimport`) and
-  surface/binary/nk (`addimport` + `importsurface`/`importbinary`/`importnk`);
-  STEP needs a newer engine, and image import is GUI-only on v202.
-* `sweep_set` checks the `setsweep` 0/1 return value; unknown properties such as
-  `solver` now return `status: error` instead of a silent success.
-
-`run` / `sweep_run` auto-save an unsaved project to a temp path before solving,
-so they never block on Lumerical's invisible "Save As" dialog when the engine is
-run hidden. That temp path is reported in `saved_to` but never masquerades as the
-project path — `session_save()` with no path still tells you the project is
-unsaved.
-
-**Creating model parameters on v202** — verified against a live engine:
-`addvar`/`setvar`/`getvar` were removed. The supported route is
-`addanalysisprop("name", type_code, value)` for **`::model` and Analysis Groups**
-and `adduserprop(...)` for **Structure Groups**, with the target **selected**
-(`type_code` is an integer: 0=number, 1=text, 2=length, 3=time, 4=frequency,
-5=material). The split matters: the GUI's *Edit analysis group* dialog lists
-**analysis** properties in its Analysis ▸ Variables table, so a `::model`
-parameter has to go through `addanalysisprop` to appear there — a property
-created with `adduserprop` does not show up in that dialog. Analysis *results*
-(the dialog's Results table) are declared with `addanalysisresult("name")`.
-`model_set` does both:
-
-```
-model_set(name="::model", properties={"gap": 200e-9})                  # new model parameter
-model_set(name="::model", properties={"gap": 200e-9},
-          property_types={"gap": "length"})                             # GUI unit type
-model_set(name="::model", results=["T_spectrum", "R_spectrum"])         # Results table rows
-
-sweep_add(..., parameters=[{"name": "gap", "parameter": "::model::gap",
-                            "start": 100e-9, "stop": 300e-9, "points": 5}])
-```
-
-Declaration is not idempotent and the analysis/user namespaces share names:
-re-declaring `gap` creates `gap2`, so declare once and update with the same
-`model_set` call afterwards. `select("::model"); queryanalysisprop("::model")`
-and `queryanalysisresult("::model")` report exactly what that dialog shows.
-
-`addsweepparameter` does not validate that the parameter path exists — a typo
-only fails when the sweep runs, so `model_get` the target first.
-
-### Module overview
 
 | Module | Purpose | Tools |
 |--------|---------|-------|
@@ -217,7 +189,7 @@ only fails when the sweep runs, so `model_get` the target first.
 | **engine** | Direct engine interaction | `run`, `execute`, `execute_file`, `reference_lookup`, `engine_status`, `engine_cleanup` |
 | **library** | Lumerical object library | `library_list`, `library_insert` |
 
-### model_add type table
+### model_add types
 
 | type | Lumerical command | Category |
 |------|-------------------|----------|
@@ -228,14 +200,40 @@ only fails when the sweep runs, so `model_get` the target first.
 | `power_monitor`, `dft_monitor`, `index_monitor`, `field_monitor`, `movie_monitor` | `addpower`, `addindex`, `addmovie` — every frequency-domain monitor is an `addpower` object on v202 (`addfield`/`adddftmonitor` do not exist) | Monitor |
 | `structure_group`, `analysis_group` | `addstructuregroup`, `addanalysisgroup` | Group |
 
-### Object library (structure groups and analysis groups)
+`model_add` also creates `port`, `mode_expansion`, `container_group`, `custom`,
+`planar_solid`, `stack` and `layer_builder`; a port needs an FDTD region first.
+
+### Behaviour you can rely on
+
+- **Ambiguous names are refused.** Two objects can share a name, so a write
+  without `index` or `all` fails with the candidate list instead of touching both.
+- **Short names resolve.** `model_get("FDTD")` works without the `::model::`
+  prefix.
+- **`result_get` requires `fields`.** Call `result_list` first, then request only
+  what you need.
+- **`model_set` declares missing properties.** A property that does not exist yet
+  is created rather than rejected. Re-declaring an existing name creates a
+  suffixed duplicate (`gap` → `gap2`), so declare once and update afterwards.
+- **Failures are never silent.** A write returns `status: ok | partial | error`
+  plus a per-item reason map; an unknown parameter is refused before any engine
+  round-trip.
+- **`run` and `sweep_run` save before solving.** An unsaved project is written to
+  a temp path first, so a hidden engine never blocks on Lumerical's invisible
+  "Save As" dialog. That path is reported in `saved_to` and never masquerades as
+  the project path — `session_save()` with no path still reports the project as
+  unsaved.
+- **`model_set` handles v202 model parameters.** The older `addvar`/`setvar`/`getvar`
+  commands do not exist on v202; `model_set` uses the supported route, including
+  the GUI unit type via `property_types`.
+
+### Object library
 
 `model_add` only creates *empty* groups. Ready-made library items — 129 of them,
-shipped with the install in `<LUMERICAL_HOME>/Resources/fdtd-library` (96
-`Structures` + 33 `Analysis`) — are inserted with `library_insert`, which wraps
-Lumerical's `addobject("<catalog id>")`: the item's `.fsp` is copied in and its
-setup script re-runs, so a library analysis group arrives with its monitors
-built and its analysis script intact.
+in `<LUMERICAL_HOME>/Resources/fdtd-library` (96 `Structures` + 33 `Analysis`) —
+are inserted with `library_insert`, which wraps Lumerical's
+`addobject("<catalog id>")`. The item's `.fsp` is copied in and its setup script
+re-runs, so a library analysis group arrives with its monitors built and its
+analysis script intact.
 
 ```
 library_list(type="Analysis")            → 33 analysis groups, with categories
@@ -245,23 +243,17 @@ library_insert(name="Qanalysis")         → Analysis Group "Qanalysis" + monito
 library_insert(name="ring_resonator")    → Structure Group "ring resonator" + 8 waveguides
 ```
 
-Ids are catalog ids and the created object keeps the item's own name (spaces
-included: `"ring resonator"`). Verified live on v202: some items are primitives
-rather than groups (`sphere`), and an unknown id is a **silent no-op** inside the
-engine — which is why `library_insert` validates the id against `catalog.xml`
-first and then reports exactly which objects exist afterwards (it raises instead
-of claiming success when the engine rolls an insert back).
+Ids are catalog ids, and the created object keeps the item's own name (spaces
+included: `"ring resonator"`). Some items are primitives rather than groups
+(`sphere`). An unknown id is a silent no-op inside the engine, so `library_insert`
+validates the id against the catalog first and then reports which objects exist
+afterwards; a rolled-back insert raises instead of claiming success.
 
-### Engine process hygiene
+### Engine processes
 
-`lumapi.FDTD()` spawns `fdtd-solutions.exe` as a **child of the bridge process**,
-and Windows does not reap children when a parent dies — so every crash, timeout or
-MCP-server recycle used to leave a hidden engine behind, holding an ANSYS license
-seat and a few hundred MB. The engine pid is now tracked and bound to a
-kill-on-close job object (a hard kill of the bridge takes the engine with it),
-the bridge closes its session on the EOF path, and stale engines left by a
-previous server generation are reaped at startup. Classification is the safety
-rule:
+`lumapi.FDTD()` starts `fdtd-solutions.exe` as a child of the bridge, and Windows
+never reaps children. An engine left behind holds an ANSYS license seat and cannot
+be re-attached. Three kinds are distinguished:
 
 | Kind | Meaning | Action |
 |------|---------|--------|
@@ -270,13 +262,12 @@ rule:
 | `foreign` | another live client (e.g. your Lumerical GUI) | **never touched** |
 
 ```
-engine_status()                          → engine_processes: owned/orphan/foreign +
-                                           stale_code (is the bridge running old code?)
+engine_status()                          → engine_processes, install_version, recent calls
 engine_cleanup(dry_run=true)             → list what would be killed
 engine_cleanup(restart_bridge=true)      → fresh bridge + fresh engine when wedged
 ```
 
-Set `FDTD_MCP_ORPHAN_SWEEP=0` to disable the startup sweep.
+Set `FDTD_MCP_ORPHAN_SWEEP=0` to disable the automatic sweep at startup.
 
 ## Usage examples
 
@@ -309,8 +300,8 @@ session_save("new_sim.fsp")
 ### Custom materials
 
 ```
-material_add(type="Sampled 3D data")                      → {name: "New material 1"}
-material_set(name="New material 1", property="name", value="PA_RCP")
+material_add(type="Sampled 3D data")                      → {name: "<auto-generated>"}
+material_set(name="<that name>", property="name", value="PA_RCP")
 # 2 columns = [f(Hz), eps] (isotropic); 4 = [f, eps_xx, eps_yy, eps_zz]
 # eps = n^2; complex values may be written as [re, im]
 material_set(name="PA_RCP", property="sampled 3d data",
@@ -323,22 +314,29 @@ model_set(name="substrate", properties={"material": "PA_RCP"})
 # importnk() targets an import OBJECT, not a material; use the set above.
 ```
 
+`material_index` samples the xx/yy/zz components. For `sampled 3d data`, four
+columns are `[f, eps_xx, eps_yy, eps_zz]` — frequency in Hz plus complex
+permittivity, not n/k.
+
 ### Structure groups and analysis groups
 
 ```
-# Create a structure group with script
+# Structure group with a script
 model_add(type="structure_group", name="dbr_stack")
 model_set("dbr_stack", {"x": 0, "y": 0})
 model_script("dbr_stack", action="set", script_type="script",
   content="addrect(); set('name', 'layer'); set('x span', 2e-6);")
 
-# Create an analysis group
+# Analysis group
 model_add(type="analysis_group", name="transmission_calc")
 model_script("transmission_calc", action="set", script_type="setup",
   content="addpower(); set('name', 'monitor');")
 model_script("transmission_calc", action="set", script_type="analysis",
   content="T = transmission('monitor');")
 ```
+
+Script property names differ by object type: `::model` and Analysis Groups have
+`setup script` / `analysis script`; Structure Groups have a single `script`.
 
 ### Run and get data
 
@@ -352,6 +350,9 @@ result_save("monitor", data="E",
   output="C:/data/fields.mat")        → export to .mat file
 ```
 
+`run` also reports engine-log diagnostics: divergence, early termination,
+autoshutoff step and count, plus the last 20 log lines.
+
 ### Parameter sweeps
 
 ```
@@ -364,103 +365,63 @@ sweep_run(name="thickness_sweep")
 sweep_result(name="thickness_sweep", result="T")   → get sweep data
 ```
 
-### Anti-hallucination
+A parameter path is not validated until the sweep runs, so `model_get` the target
+first. `sweep_set` checks the engine's return value, so an unknown property such
+as `solver` reports `status: error` instead of a silent success.
+
+### Layer stacks
+
+`stack_report` sorts objects by z and reports thickness, material and mesh order,
+flagging overlapping layers, gaps, sub-nanometre layers, layers outside the FDTD
+z range, and structures that fill the transverse PML.
+
+### Verifying Lumerical API names
+
+Model knowledge of Lumerical FDTD is thin, so the server ships a reference of
+verified API signatures:
 
 ```
-reference_lookup(list_only=true)       → verify function names exist
-reference_lookup(name="addrect")       → get signature + pitfalls
-execute("?getnamed('FDTD', 'dimension')")  → ?expr captures return value
+reference_lookup(list_only=true)       → confirm a function name exists
+reference_lookup(name="addrect")       → signature + pitfalls
+execute("?getnamed('FDTD', 'dimension')")  → ?expr captures the return value
 ```
 
-### Diagnostics — "is the running code actually my code?"
+`execute()` and `model_script(action="set")` return a non-blocking warning for
+unrecognised function names, so a hallucinated call surfaces before it reaches
+the engine.
+
+### Diagnostics
 
 ```
 engine_status()
-  → {bridge_code_id, disk_code_id, stale_code, project_path, autosave_path,
-     session_generation, engine: {install_version, verified_against},
-     recent_calls: [...], server: {server_code_id, tool_count, ...}}
+  → {project_path, autosave_path, session_generation, engine_processes,
+     engine: {install_version, verified_against}, recent_calls: [...], ...}
 ```
 
-`stale_code: true` means the bridge process predates your edit: bridge-side
-changes (`bridge.py`, `handlers/`, `engine/`) only apply once that process
-restarts. `engine_status` also works with no project open, and reports the last
-50 calls with timings and errors.
-
-## Key design principles
-
-- **Unified CRUD** — every module uses consistent `add`/`get`/`set`/`delete` naming
-- **Single-source dispatch** — `dispatch.json` maps every tool to its bridge handler; both processes read the same table, so the two sides can't drift (and a test enforces it)
-- **Execute is transparent** — `execute(code)` passes LSF directly to the engine with no parsing
-- **model_set declares missing properties** — updates go through `setnamed`; a property that does not exist yet is declared with `adduserprop`/`addanalysisprop` (integer type code) on the model root or a group, and anything that still fails is reported in `properties_failed`/`failures` with `status: partial|error` instead of a silent `ok`
-- **result_get requires fields** — call `result_list` first to discover available fields, then request only what you need
-- **Short names resolve** — `model_get("FDTD")` works without the `::model::` prefix
-
-## Files
-
-```
-fdtd-mcp/
-├── README.md
-├── README_zh.md
-├── LICENSE
-├── pyproject.toml
-├── install.py
-├── fdtd_mcp/
-│   ├── __init__.py
-│   ├── discovery.py      # auto-detect Lumerical installation
-│   ├── toolspec.py       # declarative tool catalogue (schema, description,
-│   │                     #   annotations, defaults, timeout class)
-│   ├── dispatch.json     # single source of truth for tool -> bridge handler
-│   ├── bridge.py         # JSON-RPC bridge shell (Lumerical Python 3.6.8)
-│   ├── engine/           # bridge-side primitives (Python 3.6.8)
-│   │   ├── constants.py  #   caps, LSF facts, run() regex
-│   │   ├── errors.py     #   BridgeError — the expected-failure channel
-│   │   ├── lsf.py        #   quoting, temp vars, `?expr` parsing
-│   │   ├── capabilities.py  # verified engine facts + code fingerprint
-│   │   ├── proctree.py   #   engine-process bookkeeping (owned/orphan/foreign,
-│   │   │                 #     job-object binding, TerminateProcess)
-│   │   ├── library.py    #   object library catalog (Resources/fdtd-library)
-│   │   └── base.py       #   shared mix-in (_call_lsf, sanitising, name resolve)
-│   ├── handlers/         # one mix-in per module: session, model, material,
-│   │                     #   attribute, sweep, result, library, engine_tools
-│   ├── server.py         # MCP server (system Python)
-│   └── cheatsheet/
-│       └── lumapi_ref.json  # Lumerical API reference (verified_against per entry)
-└── tests/
-    ├── test_*.py            # pytest suite against tests/fake_engine.py (no Lumerical needed)
-    ├── test_capability_guard.py  # code <-> cheatsheet <-> allowlist consistency
-    ├── test_toolspec.py     # the declarative catalogue stays consistent
-    ├── test_proctree.py     # which engine processes may be killed (never foreign)
-    ├── test_engine_reaping.py    # session transitions / exit never orphan an engine
-    ├── test_library.py      # object-library catalog + insert (fake and real layout)
-    ├── run_bridge_live.py   # opt-in real-engine smoke test (needs a Lumerical install)
-    ├── live_orphan_check.py # opt-in: EOF / hard-kill / close leave no engine behind
-    └── test_live_smoke.py   # pytest wrapper for it (FDTD_MCP_LIVE=1)
-```
-
-Run the offline suite (no Lumerical needed) and the real-engine check:
-
-```
-python -m pytest tests -q                                  # fake engine
-$env:FDTD_MCP_LIVE=1; python -m pytest tests/test_live_smoke.py   # real engine
-"%LUMERICAL_HOME%\python-3.6.8-embed-amd64\python.exe" tests/run_bridge_live.py
-```
+`engine_status` works with no project open. It reports the engine processes it
+manages, the Lumerical version it is driving, and the last 50 calls with timings
+and errors — enough to tell a hung engine from a wrong argument without reading
+any logs.
 
 ## Requirements
 
-- Python ≥ 3.10
+- [`uv`](https://docs.astral.sh/uv/) — provisions the interpreter pinned in
+  `.python-version` (3.12), so no system Python is needed
 - Lumerical FDTD (v202 or later)
-- `mcp`
+- `mcp>=1.28,<2` — the upper bound is deliberate: MCP Python SDK 2.x replaced the
+  `@app.list_tools()` / `@app.call_tool()` decorators, and `server.py` fails at
+  import time on it. `uv.lock` pins the working set.
 
 ## Timeouts
 
-`run`, `sweep_run`, `execute`, `execute_file` block until the engine finishes.
+`run`, `sweep_run`, `execute` and `execute_file` block until the engine finishes.
 By default there is **no timeout**, so legitimate long simulations are never cut
-short. If you want a bound (e.g. to stop a hung engine freezing the session),
-set the `FDTD_MCP_CALL_TIMEOUT` env var in seconds, or pass `timeout=<seconds>`
-to a single call. On expiry the bridge is killed and auto-restarted on the next
-call — note this discards unsaved in-memory engine state, so save your project
-before running long simulations (the caller is warned on the next call).
+short. To bound a call — to stop a hung engine freezing the session — set
+`FDTD_MCP_CALL_TIMEOUT` in seconds, or pass `timeout=<seconds>` to a single call.
+On expiry the bridge is killed and auto-restarted on the next call; that discards
+unsaved in-memory engine state, so save your project before running long
+simulations. The caller is warned on the next call.
 
-Engine launches (`session_open`, `session_new`, `session_close`) additionally get
-a short bound — `FDTD_MCP_LAUNCH_TIMEOUT`, default 300 s — so a wedged launch
-reports a diagnosable error instead of hanging the session for minutes.
+Engine launches (`session_open`, `session_new`, `session_close`) also get a bound
+— `FDTD_MCP_LAUNCH_TIMEOUT`, default 300 s — so a wedged launch reports a
+diagnosable error instead of hanging the session for minutes.

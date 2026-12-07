@@ -168,6 +168,7 @@ This integration and the Claude Code registration are independent.
 | `Lumerical FDTD installation not found` | Pass `--lumerical-home` — see step 4 |
 | Tools disappear after moving the repository | The registered command holds an absolute path; update it, or use the portable form below |
 | `ModuleNotFoundError: mcp` | Another interpreter is running; use `.venv`'s python |
+| `run` or `sweep_run` fails with `PermissionError: [Errno 13] Permission denied: '...\_mcp_auto_<pid>.fsp'` | A sandbox labelled the workspace low-integrity, and `.venv` inherited it, so the server cannot write `%TEMP%`. Check with `icacls "<repo>"` — a `Mandatory Label\Low Mandatory Level` line means affected. Fix: build the venv outside the workspace with `UV_PROJECT_ENVIRONMENT=<path outside> uv sync` and register that python; the source stays put |
 
 Portable form that survives moving the repository — one extra `uv` parent process,
 but no absolute interpreter path:

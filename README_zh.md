@@ -147,6 +147,7 @@ DSH 通过官方插件 `@deepseek-ai/dsh-mcp-client` 接入 MCP 服务器。把�
 | 报 `Lumerical FDTD installation not found` | 加 `--lumerical-home`，见第 4 步 |
 | 移动仓库后工具消失 | 注册命令里是绝对路径，改路径；或改用下面的可搬迁写法 |
 | `ModuleNotFoundError: mcp` | 用的是别的解释器，改用 `.venv` 的 python |
+| `run` 或 `sweep_run` 报 `PermissionError: [Errno 13] Permission denied: '...\_mcp_auto_<pid>.fsp'` | 沙箱给工作区打了低完整性标签，`.venv` 继承了这个标签，服务器写不了 `%TEMP%`。用 `icacls "<repo>"` 确认，出现 `Mandatory Label\Low Mandatory Level` 行即受影响。处理：`UV_PROJECT_ENVIRONMENT=<工作区外路径> uv sync` 把环境建到工作区外，注册那个 python，源码不用动 |
 
 可搬迁写法，仓库改名/移动后仍可用 —— 多一层 `uv` 父进程，但命令里没有绝对解释器路径：
 

@@ -579,6 +579,10 @@ class FakeFDTD(object):
                 if t == 'Power Monitor':
                     # A power monitor used as a DFT monitor computes E/H datasets
                     # too (when E/H outputs are enabled), matching the real engine.
+                    # Real v202 also lists the interactive `farfield` result for
+                    # a multi-frequency DFT monitor; fetching it via getresult
+                    # opens the far-field frequency-selection path.
+                    datasets['farfield'] = {'interactive': True}
                     datasets['T'] = {'f': 3e8 / wl, 'lambda': wl,
                                      'T': np.linspace(0, 1, 20),
                                      'R': np.linspace(1, 0, 20),
@@ -1103,6 +1107,11 @@ class FakeFDTD(object):
                     raise KeyError('No results for ' + name)
                 return '\n'.join(sorted(ds.keys()))
             name, dataset = args[0], args[1]
+            if dataset.strip().lower() == 'farfield':
+                raise RuntimeError(
+                    'getresult(..., "farfield") is the interactive far-field '
+                    'path (opens the frequency-selection dialog); the bridge '
+                    'must not call it')
             ds = self._results.get(name)
             if not ds or dataset not in ds:
                 raise KeyError('No dataset %s for %s' % (dataset, name))

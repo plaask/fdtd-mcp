@@ -225,6 +225,107 @@ def strip_comments_and_strings(code):
     return ''.join(out)
 
 
+_CALL_RE = re.compile(r'\b([A-Za-z_]\w*)\s*\(')
+
+
+def _mask_comments_and_strings(code):
+    """Blank out comments and string literals, keeping offsets/newlines."""
+    out = []
+    quote = None
+    i = 0
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if quote:
+            if ch == '\\' and i + 1 < n:
+                out.append(' ')
+                out.append(' ')
+                i += 2
+                continue
+            out.append('\n' if ch == '\n' else ' ')
+            if ch == quote:
+                quote = None
+            i += 1
+        elif ch in '"\'':
+            quote = ch
+            out.append(' ')
+            i += 1
+        elif ch == '#' or ch == '%':
+            while i < n and code[i] != '\n':
+                out.append(' ')
+                i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return ''.join(out)
+
+
+def find_interactive_farfield_calls(code):
+    """Return raw `getresult(<monitor>, "farfield")` calls in LSF code.
+
+    `farfield` is an interactive GUI result, not stored monitor data: on a
+    visible engine `getresult(monitor, "farfield")` opens the far-field
+    frequency-selection window (a modal dialog), and on the hidden use this
+    bridge runs it fails/blocks.  Detection is quote- and comment-aware and
+    only matches a literal second argument; dynamic dataset names are not
+    statically detectable.  `farfield3d(...)` is not a match.
+    """
+    if not code:
+        return []
+    mask = _mask_comments_and_strings(code)
+    hits = []
+    pos = 0
+    while True:
+        m = _CALL_RE.search(mask, pos)
+        if not m:
+            break
+        name = m.group(1)
+        open_pos = m.end() - 1
+        depth = 0
+        end = None
+        for i in range(open_pos, len(mask)):
+            ch = mask[i]
+            if ch == '(':
+                depth += 1
+            elif ch == ')':
+                depth -= 1
+                if depth == 0:
+                    end = i
+                    break
+        if end is None:
+            pos = m.end()
+            continue
+        if name == 'getresult':
+            raw = code[open_pos + 1:end]
+            args = split_args(raw)
+            if len(args) >= 2:
+                try:
+                    second = literal(args[1])
+                except Exception:
+                    second = None
+                if isinstance(second, str) and second.strip().lower() == 'farfield':
+                    hits.append(code[m.start():end + 1])
+        # Keep scanning inside this call's arguments too: the dangerous call
+        # can be nested, e.g. write(path, getresult("R", "farfield")).
+        pos = open_pos + 1
+    return hits
+
+
+def interactive_farfield_message(code):
+    """Actionable rejection text, or None when the code is not hazardous."""
+    hits = find_interactive_farfield_calls(code)
+    if not hits:
+        return None
+    return (
+        'Refused: %s is the interactive far-field result path, not a stored '
+        'dataset. getresult(monitor, "farfield") opens the far-field '
+        'frequency-selection window (Select frequency on a visible engine) '
+        'and can block this hidden engine. Use farfield3d(monitor, f_index, '
+        'na, nb) instead; f_index is the 1-based frequency index (not a '
+        'wavelength or frequency value). See reference_lookup(name='
+        '"farfield3d").' % hits[0])
+
+
 def percent_comment_lines(code):
     """1-based line numbers of lines that start with `%` — invalid LSF on v202.
 

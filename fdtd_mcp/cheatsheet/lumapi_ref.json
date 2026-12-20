@@ -1,7 +1,7 @@
 {
   "meta": {
     "scope": "Commonly-used Lumerical script API subset — NOT exhaustive. If a function is not listed here, do NOT assume its signature; call reference_lookup(list_only=true) or check Lumerical documentation.",
-    "verified_against": "v202 (2020 R2) - live engine probes 2026-09/2026-11",
+    "verified_against": "v202 (2020 R2) - live engine probes 2026-09/2026-11/2026-12",
     "note": "Each entry's verified_against should be updated to the Lumerical version (e.g. '241') after live verification. Mark 'pending' until then."
   },
   "getresult": {
@@ -13,10 +13,11 @@
     },
     "common_pitfalls": [
       "getresult returns a dataset object, not a scalar — use .field access (via getv) to get arrays",
-      "Second arg specifies which dataset within the monitor's results; with one arg it returns a list of available datasets"
+      "Second arg specifies which dataset within the monitor's results; with one arg it returns a list of available datasets",
+      "Verified live on v202 (2026-12): the one-arg list for a 121-point DFT monitor included the interactive result `farfield`. Calling getresult(monitor,\"farfield\") triggers the GUI far-field frequency-selection path (Select frequency window on a visible engine; fails/blocks on the hidden engine) — never fetch it from automation; use farfield3d(monitor, f_index, na, nb) in analysis mode instead"
     ],
     "category": "result",
-    "verified_against": "proven — used in _cmd_get_result_data"
+    "verified_against": "proven — used in _cmd_get_result_data; farfield-list behavior live-probed 2026-12"
   },
   "getdata": {
     "signature": "getdata(\"monitor_name\", \"field_name\")",
@@ -430,79 +431,94 @@
     "verified_against": "proven — used in _cmd_get_sweep_info"
   },
   "farfield": {
-    "signature": "NOT AVAILABLE in v202 — 'farfield is not a valid function or variable name'. Use farfield3d / farfieldpolar3d for far-field projection.",
-    "returns": "none (performs far-field projection on selected monitor in analysis mode)",
+    "signature": "NOT AVAILABLE in v202 — 'farfield is not a valid function or variable name'. Use farfield3d / farfieldvector3d / farfieldpolar3d directly.",
+    "returns": "n/a",
     "valid_args": {},
     "common_pitfalls": [
-      "Must be called in analysis mode (switchtolayout first to go back, then run?)",
-      "farfieldfilter(α) sets the numerical aperture filter (α∈[0,1]) — α=0.8 is valid but filters at NA=0.8",
-      "Results accessed via farfield3d() / farfieldpolar() after farfield() call"
+      "Verified live on v202: farfield() and farfieldpolar() are gone; no preceding projection command is needed before farfield3d()/farfieldvector3d()/farfieldpolar3d()",
+      "farfield3d() computes its own far-field projection from the monitor's E and H data; the old 'call farfield() first' advice was wrong",
+      "getresult(monitor,\"farfield\") is the interactive GUI far-field result path (Select frequency window on a monitor with more than one frequency point), not stored data; use farfield3d(monitor, f_index, na, nb) in script instead",
+      "farfieldfilter and farfieldsettings are separate working commands, not part of farfield()"
     ],
     "category": "analysis",
-    "verified_against": "v202 - live engine probe 2026-11 (dead)"
+    "verified_against": "v202 - live engine probe 2026-11 (dead); guidance re-verified live 2026-12"
   },
   "farfield3d": {
-    "signature": "farfield3d()  (exact behavior PENDING verification)",
-    "returns": "3D far-field amplitude/phase data",
-    "valid_args": {},
+    "signature": "out = farfield3d(\"mname\", f, na, nb, illumination, periodsa, periodsb, index, direction)  or  farfield3d(dataset, f, na, nb, ...)",
+    "returns": "far-field intensity |E|^2: N x M for one frequency point (N=na, M=nb), N x M x P when f is a vector of P frequency indices; no phase (use farfieldvector3d / farfieldpolar3d for complex fields)",
+    "valid_args": {
+      "mname": "monitor name that records E and H (a DFT/field monitor)",
+      "dataset": "alternative to mname: rectilinear dataset containing both E and H",
+      "f": "frequency INDEX (1-based); optional, default 1; scalar or vector; NOT a wavelength or a frequency in Hz",
+      "na / nb": "far-field resolution; optional, defaults 150 / 150",
+      "illumination": "optional, default 1: Gaussian illumination = 1, plane wave illumination = 2 (for periodic structures)",
+      "periodsa / periodsb": "number of periods used for periodic illumination; optional, defaults 1 / 1",
+      "index": "optional refractive index for the projection; default value at the monitor center",
+      "direction": "optional +1 or -1; default direction of maximum power flow"
+    },
     "common_pitfalls": [
-      "Should be called after farfield() projection has been computed",
-      "Returns angular distribution data"
+      "Verified live on v202 (2026-12): farfield3d(\"R\") returned 150x150 (default f=1, na=nb=150); farfield3d(\"R\",60,201,201) returned 201x201; farfield3d(\"R\",[60,61],11,11) returned 11x11x2; call after the run in analysis mode with recorded E/H results",
+      "f is a 1-based frequency index, not lambda or Hz; in the live probe's 121-point 400-1000 nm monitor f(60)=4.31356e14 Hz (~695 nm)",
+      "Does NOT open the Select frequency dialog and needs no preceding farfield() call; getresult(monitor,\"farfield\") is the interactive GUI path and must not be used in scripts/automation",
+      "For complex far-field vectors use farfieldvector3d (Cartesian) or farfieldpolar3d (spherical); farfield3d returns only |E|^2",
+      "For exact field values at given points use farfieldexact3d; for cone integration use farfield3dintegrate"
     ],
     "category": "analysis",
-    "verified_against": "v202 - live engine probes 2026-11"
+    "verified_against": "v202 - live engine probes 2026-12; optional args/defaults from Ansys docs"
   },
   "farfieldpolar": {
     "signature": "NOT AVAILABLE in v202 — 'farfieldpolar is not a valid function or variable name'. Use farfieldpolar2d / farfieldpolar3d instead.",
-    "returns": "polar far-field data array (angle, amplitude, phase)",
-    "valid_args": {
-      "monitor_name": "name of the far-field monitor"
-    },
+    "returns": "n/a",
+    "valid_args": {},
     "common_pitfalls": [
-      "farfieldpolar3d exists — 3D polar data",
-      "farfieldpolar2d exists — 2D polar cross-section"
+      "Verified live on v202: the command is gone; farfieldpolar2d(...) and farfieldpolar3d(...) are the working replacements",
+      "farfieldpolar3d returns complex spherical components (Er, Etheta, Ephi); farfield3d returns intensity |E|^2"
     ],
     "category": "analysis",
     "verified_against": "v202 - live engine probe 2026-11 (dead)"
   },
   "transmission": {
-    "signature": "transmission(\"monitor_name\")  (exact signature PENDING verification)",
-    "returns": "transmission spectrum (array, indexed by frequency)",
+    "signature": "out = transmission(\"monitor_name\")",
+    "returns": "transmission spectrum vs frequency (live probe: 121x1 on a 121-point DFT monitor with output power); T is the fraction of source power crossing the monitor",
     "valid_args": {
-      "monitor_name": "name of a power monitor"
+      "monitor_name": "name of a power/DFT monitor with a T result"
     },
     "common_pitfalls": [
-      "Verified live on v202 (2026-11): the command exists; without monitor data it reports \"no d-card ... with the necessary data\"",
-      "Returns total transmission (T) through the monitor plane",
-      "For polarization-resolved transmission use getresult + field component"
+      "Verified live on v202 (2026-12): transmission(\"R\") returned a 121x1 array on a 121-point DFT monitor; the monitor must have transmission data (run first)",
+      "Verified live on v202 (2026-11): without monitor data it reports \"no d-card ... with the necessary data\"",
+      "For polarization-resolved transmission use getresult + field component",
+      "Check the sign/direction before treating the returned power as positive reflectance/transmittance"
     ],
     "category": "analysis",
-    "verified_against": "v202 - live engine probes 2026-11"
+    "verified_against": "v202 - live engine probes 2026-12"
   },
   "dipolepower": {
-    "signature": "dipolepower()  (exact signature PENDING verification)",
-    "returns": "total power emitted by a dipole source",
-    "valid_args": {},
+    "signature": "out = dipolepower(f)  or  out = dipolepower(f, name)",
+    "returns": "power injected into the simulation region by the dipole source at frequency points f (Hz); Watts with cwnorm, Watts/Hz^2 with nonorm (per Ansys docs)",
+    "valid_args": {
+      "f": "frequency points in Hz (vector), not a frequency index",
+      "name": "optional dipole object name; omit to sum all dipoles"
+    },
     "common_pitfalls": [
-      "Verified live on v202 (2026-11): the command exists but returns an empty error string when the context is not suitable (this is documented in docs/verified/v202.md)",
-      "Returns the total radiated power — useful for normalizing Purcell factor calculations",
-      "Must be called in analysis mode with the dipole as an active source"
+      "Verified live on v202 (2026-12): dipolepower(3e14) in a project with no dipole returned 0.0; the command exists and takes a frequency in Hz",
+      "Not reliable for a dipole inside a dispersive medium (nonzero imaginary index); use a box of monitors around the dipole there (per Ansys docs)",
+      "Unlike sourcepower (power in a homogeneous medium), dipolepower is the actual power injected into the simulated structure"
     ],
     "category": "analysis",
-    "verified_against": "v202 - live engine probes 2026-11"
+    "verified_against": "v202 - live engine probes 2026-12; signature/defaults from Ansys docs"
   },
   "haveresult": {
-    "signature": "haveresult(\"name\")  (exact signature PENDING verification)",
-    "returns": "1 (true) or 0 (false) — whether the named result exists",
+    "signature": "out = haveresult(\"name\")",
+    "returns": "1 (true) or 0 (false): whether the object can hold/has results; live probe haveresult(\"R\") returned 1.0 after a run",
     "valid_args": {
       "name": "monitor or element name"
     },
     "common_pitfalls": [
-      "Verified live on v202 (2026-11): returns 1.0/0.0; it is true for objects that CAN hold results, so confirm with getresult before treating it as \"data exists\"",
+      "Verified live on v202 (2026-11 and 2026-12): returns 1.0/0.0; it is true for objects that CAN hold results, so confirm with getresult before treating it as \"data exists\"",
       "Use this BEFORE getresult to avoid errors when no results exist yet"
     ],
     "category": "result",
-    "verified_against": "v202 - live engine probes 2026-11"
+    "verified_against": "v202 - live engine probes 2026-12"
   },
   "matlabsave": {
     "signature": "matlabsave(\"filepath.mat\", variable)",
@@ -760,26 +776,272 @@
     "verified_against": "Lumerical docs; mirrored by the fake engine"
   },
   "farfieldpolar2d": {
-    "signature": "farfieldpolar2d(...)  [2D polar far-field projection]",
-    "returns": "2D polar far-field data",
-    "valid_args": {},
+    "signature": "out = farfieldpolar2d(\"mname\", ...)  or  farfieldpolar2d(dataset, ...); arguments are the same as farfield2d (f, n, illumination, periods, index, direction)",
+    "returns": "complex electric field components in spherical coordinates for the 2D far-field projection (not intensity)",
+    "valid_args": {
+      "mname / dataset": "monitor or rectilinear dataset containing E and H",
+      "f": "frequency index (optional, default 1); scalar or vector",
+      "n": "number of far-field points (optional, default 2000)",
+      "illumination": "optional, default 1 (Gaussian=1, plane wave=2)",
+      "periods": "number of periods for periodic illumination (optional, default 1)",
+      "index / direction": "optional projection index / direction (+1 or -1)"
+    },
     "common_pitfalls": [
-      "Verified live on v202 (2026-11): the command exists; without a suitable monitor/data it reports \"the simulation has the wrong dimension\" or \"monitor ... cannot be found\"",
-      "Use after a run, in analysis mode, with a monitor that has the necessary far-field data"
+      "Verified live on v202 (2026-12): the command exists; in a 3D simulation farfieldpolar2d(\"R\",60,11) reports 'the simulation has the wrong dimension for farfieldpolar2d'",
+      "2D simulations only; use farfieldpolar3d in 3D",
+      "Returns complex fields, not |E|^2; use farfield2d for intensity"
     ],
     "category": "analysis",
-    "verified_against": "v202 - live engine probes 2026-11"
+    "verified_against": "v202 - live existence probe 2026-12; arguments from Ansys docs"
   },
   "farfieldpolar3d": {
-    "signature": "farfieldpolar3d(...)  [3D polar far-field projection]",
-    "returns": "3D polar far-field data",
-    "valid_args": {},
+    "signature": "out = farfieldpolar3d(\"mname\", ...)  or  farfieldpolar3d(dataset, ...); same arguments as farfield3d",
+    "returns": "complex spherical components (Er, Etheta, Ephi): N x M x 3 for one frequency point, or N x M x 3 x P for P frequencies",
+    "valid_args": {
+      "mname / dataset": "monitor or rectilinear dataset containing E and H",
+      "f": "1-based frequency index (optional, default 1); scalar or vector",
+      "na / nb": "far-field resolution (optional, defaults 150 / 150)",
+      "illumination / periodsa / periodsb / index / direction": "same optional arguments and defaults as farfield3d"
+    },
     "common_pitfalls": [
-      "Verified live on v202 (2026-11): the command exists; without monitor data it reports \"the requested monitor with the necessary data cannot be found\"",
-      "Use after a run, in analysis mode"
+      "Verified live on v202 (2026-12): farfieldpolar3d(\"R\",60,11,11) returned size 11x11x3; analysis mode with recorded E/H results required",
+      "Returns complex fields, not |E|^2; use farfield3d for intensity and farfieldvector3d for Cartesian components",
+      "The third axis is (Er, Etheta, Ephi); a vector f adds the frequency axis P (per Ansys docs)"
     ],
     "category": "analysis",
-    "verified_against": "v202 - live engine probes 2026-11"
+    "verified_against": "v202 - live engine probes 2026-12; vector-f shape from Ansys docs"
+  },
+  "farfieldvector3d": {
+    "signature": "out = farfieldvector3d(\"mname\", ...)  or  farfieldvector3d(dataset, ...); same arguments as farfield3d",
+    "returns": "complex Cartesian electric fields (Ex, Ey, Ez): N x M x 3 for one frequency point, or N x M x 3 x P for P frequencies",
+    "valid_args": {
+      "mname / dataset": "monitor or rectilinear dataset containing E and H",
+      "f / na / nb / illumination / periodsa / periodsb / index / direction": "same optional arguments and defaults as farfield3d"
+    },
+    "common_pitfalls": [
+      "Verified live on v202 (2026-12): farfieldvector3d(\"R\",60,11,11) returned size 11x11x3",
+      "Returns complex fields, not intensity; use farfield3d for |E|^2 and farfieldpolar3d for spherical components"
+    ],
+    "category": "analysis",
+    "verified_against": "v202 - live engine probes 2026-12; arguments from Ansys docs"
+  },
+  "farfieldux": {
+    "signature": "out = farfieldux(\"mname\", f, na, nb, index)  or  farfieldux(dataset, f, na, nb, index)",
+    "returns": "matrix of direction cosine ux corresponding to farfield3d data: spatial values x number of frequency points; a single frequency gave na x 1 in the live probe",
+    "valid_args": {
+      "mname / dataset": "monitor or rectilinear dataset containing E and H",
+      "f": "frequency index (optional, default 1)",
+      "na / nb": "far-field resolution (same as the farfield3d call it pairs with)",
+      "index": "optional refractive index for the projection"
+    },
+    "common_pitfalls": [
+      "Verified live on v202 (2026-12): farfieldux(\"R\",60,21,21) returned 21x1 (one frequency point)",
+      "Arguments mirror farfield3d; the monitor orientation decides which axis 'a' corresponds to (XY monitor: x)",
+      "Pair with farfield3dintegrate / farfieldspherical using the same f and resolution"
+    ],
+    "category": "analysis",
+    "verified_against": "v202 - live engine probes 2026-12"
+  },
+  "farfielduy": {
+    "signature": "out = farfielduy(\"mname\", f, na, nb, index)  or  farfielduy(dataset, f, na, nb, index)",
+    "returns": "matrix of direction cosine uy corresponding to farfield3d data: spatial values x number of frequency points; a single frequency gave 21 x 1 in the live probe",
+    "valid_args": {
+      "mname / dataset": "monitor or rectilinear dataset containing E and H",
+      "f": "frequency index (optional, default 1)",
+      "na / nb": "far-field resolution (same as the farfield3d call it pairs with)",
+      "index": "optional refractive index for the projection"
+    },
+    "common_pitfalls": [
+      "Verified live on v202 (2026-12): farfielduy(\"R\",60,21,21) returned 21x1 (one frequency point)",
+      "Arguments mirror farfield3d; the monitor orientation decides which axis 'b' corresponds to (XY monitor: y)",
+      "Pair with farfield3dintegrate / farfieldspherical using the same f and resolution"
+    ],
+    "category": "analysis",
+    "verified_against": "v202 - live engine probes 2026-12"
+  },
+  "farfield3dintegrate": {
+    "signature": "out = farfield3dintegrate(E2, ux, uy, halfangle, theta0, phi0)",
+    "returns": "integral of |E|^2 over a cone (the direction-cosine change of variables is done internally); scalar or vector matching the length of the angle arguments",
+    "valid_args": {
+      "E2": "|E|^2 from farfield3d with the same f and resolution",
+      "ux / uy": "from farfieldux / farfielduy with the same f and resolution",
+      "halfangle": "cone half-angle in degrees; optional, default 90 (entire hemisphere), 0..90",
+      "theta0 / phi0": "cone center in degrees; optional, defaults 0 / 0; theta0 0..90, phi0 0..360"
+    },
+    "common_pitfalls": [
+      "Verified live on v202 (2026-12): farfield3dintegrate(E2, ux, uy, 26.74, 0, 0) and farfield3dintegrate(E2, ux, uy) both returned numeric values on a 21x21 far field",
+      "Angles are in degrees, not radians",
+      "Use the same frequency index and resolution for E2, ux and uy; integrate over the default hemisphere to normalize a cone fraction"
+    ],
+    "category": "analysis",
+    "verified_against": "v202 - live engine probes 2026-12; argument defaults/ranges from Ansys docs"
+  },
+  "farfieldspherical": {
+    "signature": "out = farfieldspherical(E2, ux, uy, theta, phi)",
+    "returns": "far-field |E|^2 interpolated onto spherical angles (theta, phi in degrees); output has size (MxN, 1) per Ansys docs; a probe with 3 theta values and scalar phi returned 3x1",
+    "valid_args": {
+      "E2": "|E|^2 from farfield3d",
+      "ux / uy": "direction cosines from farfieldux / farfielduy (same f and resolution)",
+      "theta": "theta values in degrees (vector or matrix)",
+      "phi": "phi values in degrees (scalar or matrix compatible with theta)"
+    },
+    "common_pitfalls": [
+      "Verified live on v202 (2026-12): farfieldspherical(E2, ux, uy, theta, 0) with 3 theta values returned 3x1",
+      "This interpolates the far-field grid; it is not a projection command",
+      "Angles are in degrees; reshape the result as documented when theta/phi are 2D grids"
+    ],
+    "category": "analysis",
+    "verified_against": "v202 - live engine probes 2026-12; semantics/shape from Ansys docs"
+  },
+  "farfieldexact3d": {
+    "signature": "out = farfieldexact3d(\"mname\", x, y, z, f, index)  or  farfieldexact3d(\"mname\", x, y, z, opt)  or dataset forms",
+    "returns": "complex E field at the x,y,z grid: array of position-grid dimensions plus a trailing component dimension of size 3; opt field=\"E and H\" returns a dataset",
+    "valid_args": {
+      "mname / dataset": "monitor or rectilinear dataset containing E and H",
+      "x / y / z": "vectors of far-field evaluation points (metres), each length L or 1",
+      "f": "frequency index (optional, default 1); scalar or vector",
+      "index": "optional refractive index for the projection (default at monitor center)",
+      "opt": "optional struct: \"field\" = \"E\" or \"E and H\", \"f\", \"index\""
+    },
+    "common_pitfalls": [
+      "Verified live on v202 (2026-12): farfieldexact3d(\"R\", 0, 0, 0, {\"field\":\"E\"}) returned a 1x1x1x3 array with nonzero |E|",
+      "Use farfieldexact for the Lx3 point-list form or for 2D; farfieldexact3d keeps the x/y/z grid dimensions and appends field components",
+      "With opt field=\"E and H\" the result is a dataset with E and H rather than a single field array (per Ansys docs)"
+    ],
+    "category": "analysis",
+    "verified_against": "v202 - live engine probes 2026-12; optional argument details from Ansys docs"
+  },
+  "farfieldexact": {
+    "signature": "out = farfieldexact(\"mname\", x, y, [z], f, index)  or  farfieldexact(\"mname\", x, [y, z], opt)  (2D and 3D forms; dataset alternatives)",
+    "returns": "E field only: L x 3 point-list matrix (one row per position, columns Ex/Ey/Ez); opt field=\"E and H\" returns a dataset with E and H; a live probe with scalar positions returned 1x3",
+    "valid_args": {
+      "mname / dataset": "monitor or rectilinear dataset containing E and H",
+      "x / y / z": "vectors of evaluation points (metres), each length L or 1; 2D takes x,y; 3D adds z",
+      "f": "frequency index (optional, default 1); scalar or vector",
+      "index": "optional refractive index for the projection",
+      "opt": "optional struct: \"field\" = \"E\" or \"E and H\", \"f\", \"index\""
+    },
+    "common_pitfalls": [
+      "Verified live on v202 (2026-12): farfieldexact(\"R\", 0, 0, 0, {\"field\":\"E\"}) returned 1x3 with nonzero |E|",
+      "Positions are taken element-by-element (i-th point = x(i),y(i),z(i)); output is Lx3; farfieldexact3d instead keeps the grid shape and appends components",
+      "2D form takes x,y; 3D form takes x,y,z; opt can request E and H"
+    ],
+    "category": "analysis",
+    "verified_against": "v202 - live engine probes 2026-12; 2D/3D forms from Ansys docs"
+  },
+  "farfield2d": {
+    "signature": "out = farfield2d(\"mname\", f, n, illumination, periods, index, direction)  or  farfield2d(dataset, ...)",
+    "returns": "2D far-field intensity |E|^2 on a 1 m radius semi-circle: N x M (N=n points, M = number of frequency points); get the corresponding angles with farfieldangle",
+    "valid_args": {
+      "mname / dataset": "monitor or rectilinear dataset containing E and H",
+      "f": "frequency index (optional, default 1); scalar or vector",
+      "n": "number of far-field points (optional, default 2000)",
+      "illumination": "optional, default 1 (Gaussian=1, plane wave=2)",
+      "periods": "number of periods (optional, default 1)",
+      "index / direction": "optional projection index / direction (+1 or -1)"
+    },
+    "common_pitfalls": [
+      "Verified live on v202 (2026-12): the command exists; farfield2d(\"R\",60,11) in a 3D simulation reports 'the simulation has the wrong dimension for farfield2d'",
+      "2D simulations only; use farfield3d in 3D",
+      "The angular grid is not uniformly spaced; obtain the angles with farfieldangle(\"mname\", f, n)"
+    ],
+    "category": "analysis",
+    "verified_against": "v202 - live existence probe 2026-12; arguments/defaults from Ansys docs"
+  },
+  "farfieldvector2d": {
+    "signature": "out = farfieldvector2d(\"mname\", ...)  or  farfieldvector2d(dataset, ...); same arguments as farfield2d",
+    "returns": "complex Cartesian electric field for the 2D far-field projection (not intensity)",
+    "valid_args": {
+      "mname / dataset": "monitor or rectilinear dataset containing E and H",
+      "f / n / illumination / periods / index / direction": "same optional arguments and defaults as farfield2d"
+    },
+    "common_pitfalls": [
+      "Verified live on v202 (2026-12): the command exists; farfieldvector2d(\"R\",60,11) in a 3D simulation reports 'the simulation has the wrong dimension for farfieldvector2d'",
+      "2D only; use farfieldvector3d in 3D and farfield2d for |E|^2"
+    ],
+    "category": "analysis",
+    "verified_against": "v202 - live existence probe 2026-12; arguments from Ansys docs"
+  },
+  "farfieldangle": {
+    "signature": "theta = farfieldangle(\"mname\", f, n, index)  or  farfieldangle(dataset, f, n, index)",
+    "returns": "vector of angles (degrees) corresponding to farfield2d data",
+    "valid_args": {
+      "mname / dataset": "monitor or rectilinear dataset containing E and H",
+      "f": "frequency index (optional, default 1); scalar or vector",
+      "n": "number of far-field points (optional, default 2000); match the farfield2d value",
+      "index": "optional refractive index for the projection"
+    },
+    "common_pitfalls": [
+      "Verified live on v202 (2026-12): the command exists; farfieldangle(\"R\",60,11) in a 3D simulation reports 'the simulation has the wrong dimension for farfieldangle'",
+      "2D simulations only; output angles are in degrees and are not linearly spaced",
+      "Use the same f and n as the farfield2d call it pairs with"
+    ],
+    "category": "analysis",
+    "verified_against": "v202 - live existence probe 2026-12; arguments from Ansys docs"
+  },
+  "farfield2dintegrate": {
+    "signature": "out = farfield2dintegrate(E2, theta, halfangle, theta0)",
+    "returns": "integral of E2(theta) over the requested angular integration region",
+    "valid_args": {
+      "E2": "E2 from farfield2d",
+      "theta": "angles from farfieldangle",
+      "halfangle": "optional, default 90 degrees, 0..90",
+      "theta0": "center angle in degrees (optional, default 0), -90..90"
+    },
+    "common_pitfalls": [
+      "Verified live on v202 (2026-12): the command exists; farfield2dintegrate(1,1,1,1) returned an argument-length error, not an invalid-function error",
+      "Angles are in degrees; E2/theta must match the farfield2d output",
+      "2D only; use farfield3dintegrate in 3D"
+    ],
+    "category": "analysis",
+    "verified_against": "v202 - live existence/argument probe 2026-12; ranges/defaults from Ansys docs"
+  },
+  "farfieldexact2d": {
+    "signature": "out = farfieldexact2d(\"mname\", x, y, f, index)  or  farfieldexact2d(\"mname\", x, y, opt)  or dataset forms",
+    "returns": "2D exact far-field complex E field at the x,y evaluation points; opt field=\"E and H\" returns a dataset",
+    "valid_args": {
+      "mname / dataset": "monitor or rectilinear dataset containing E and H",
+      "x / y": "vectors of evaluation points (metres), each length L or 1",
+      "f": "frequency index (optional, default 1)",
+      "index": "optional refractive index for the projection",
+      "opt": "optional struct: \"field\" = \"E\" or \"E and H\", \"f\", \"index\""
+    },
+    "common_pitfalls": [
+      "Verified live on v202 (2026-12): the command exists; farfieldexact2d(\"R\",0,0) in a 3D simulation reports 'the simulation has the wrong dimension for farfieldexact2d'",
+      "2D only; use farfieldexact3d in 3D",
+      "Exact projection at given points; use farfield2d for the angular far-field grid"
+    ],
+    "category": "analysis",
+    "verified_against": "v202 - live existence probe 2026-12; arguments from Ansys docs"
+  },
+  "farfieldfilter": {
+    "signature": "out = farfieldfilter  (getter)  or  farfieldfilter(alpha)  (setter)",
+    "returns": "getter returns the current far-field filter width; setter returns none",
+    "valid_args": {
+      "alpha": "filter width parameter between 0 and 1 (alpha = a/(a+b)); default 0 turns the filter off; applied to all far-field projections"
+    },
+    "common_pitfalls": [
+      "Verified live on v202 (2026-12): 'fv = farfieldfilter;' returned 0 (default, filter off)",
+      "Getter has no parentheses; the setter is farfieldfilter(alpha)",
+      "The filter suppresses ripples from clipping of near fields at the monitor edge (spatial filtering); it is not a numerical-aperture cutoff"
+    ],
+    "category": "analysis",
+    "verified_against": "v202 - live engine probes 2026-12; semantics from Ansys docs"
+  },
+  "farfieldsettings": {
+    "signature": "farfieldsettings(\"property\", value)",
+    "returns": "none (sets far-field settings applied to all far-field projections)",
+    "valid_args": {
+      "property": "setting name, e.g. \"far field filter\", \"override near field mesh\", \"near field samples per wavelength\"",
+      "value": "number or string"
+    },
+    "common_pitfalls": [
+      "Verified live on v202 (2026-12): farfieldsettings(\"far field filter\", 0) returned ok (the value was already 0; no state change)",
+      "Setter only; use farfieldfilter to read the filter width",
+      "Settings apply to all subsequent far-field projections in the session"
+    ],
+    "category": "analysis",
+    "verified_against": "v202 - live engine probes 2026-12; property names from Ansys docs"
   },
   "addimport": {
     "signature": "addimport()  or  addimport(struct)",

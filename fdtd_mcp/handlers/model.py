@@ -18,7 +18,7 @@ from ..engine.base import BridgeBase
 from ..engine.capabilities import (ANALYSIS_RESULT_FUNCTION, IMPORT_KINDS,
                                    OBJECT_TYPES, user_prop_function)
 from ..engine.errors import BridgeError
-from ..engine.lsf import lsf_quote
+from ..engine.lsf import interactive_farfield_message, lsf_quote
 
 
 class ModelHandlers(BridgeBase):
@@ -1240,6 +1240,9 @@ class ModelHandlers(BridgeBase):
         name = p.get('name', '::model')
         stype = p.get('script_type') or p.get('type')  # 'setup' or 'analysis'
         content = p['content']
+        msg = interactive_farfield_message(content)
+        if msg:
+            raise BridgeError(msg)
 
         self._select_one(name, p.get('index'))
         if name == '::model':

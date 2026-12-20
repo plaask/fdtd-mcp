@@ -137,3 +137,31 @@ def test_server_allowlist_does_not_bless_unavailable_commands():
         '_LSF_BUILTINS allowlists command(s) that do not exist, so the '
         'anti-hallucination warning stays silent for them: '
         + ', '.join(offenders))
+
+
+_FARFIELD_LIVE = (
+    'farfield2d', 'farfield3d', 'farfieldangle', 'farfieldfilter',
+    'farfieldsettings', 'farfieldspherical', 'farfieldpolar2d',
+    'farfieldpolar3d', 'farfieldvector2d', 'farfieldvector3d',
+    'farfield2dintegrate', 'farfield3dintegrate', 'farfieldux', 'farfielduy',
+    'farfieldexact', 'farfieldexact2d', 'farfieldexact3d',
+)
+
+
+def test_farfield_family_entries_are_live_and_allowlisted():
+    cs = _cheatsheet()
+    dead = _unavailable_commands()
+    allow = _server_allowlist()
+    for name in _FARFIELD_LIVE:
+        assert name in cs, name
+        assert name not in dead, name
+        assert name in allow, name
+    assert {'farfield', 'farfieldpolar'} <= dead
+    assert 'farfield' in cs and 'farfieldpolar' in cs
+
+
+def test_cheatsheet_has_no_pending_signatures():
+    for name, entry in _cheatsheet().items():
+        if name == 'meta':
+            continue
+        assert 'PENDING' not in (entry.get('signature') or ''), name

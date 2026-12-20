@@ -774,8 +774,15 @@ _LSF_BUILTINS = frozenset({
     'getelectric', 'getmagnetic',
     'clearresults', 'clearanalysis',
     'haveresult',
-    # Farfield / transmission
-    'farfield3d', 'farfieldpolar2d', 'farfieldpolar3d',
+    # Far-field script family (v202, live-probed) + transmission.
+    # NOTE: farfield() and farfieldpolar() are DEAD in v202 and deliberately
+    # absent; use farfield3d / farfieldvector3d / farfieldpolar3d directly.
+    'farfield2d', 'farfield3d', 'farfieldangle', 'farfieldfilter',
+    'farfieldsettings', 'farfieldspherical', 'farfieldpolar2d',
+    'farfieldpolar3d', 'farfieldvector2d', 'farfieldvector3d',
+    'farfield2dintegrate', 'farfield3dintegrate',
+    'farfieldux', 'farfielduy', 'farfieldexact', 'farfieldexact2d',
+    'farfieldexact3d',
     'transmission', 'dipolepower',
     # Analysis / setup run
     'runsetup', 'runanalysis',

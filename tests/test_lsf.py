@@ -6,7 +6,9 @@ raw string interpolation, fixed-name engine scratch variables, and the fragile
 `?expr` regex.
 """
 from fdtd_mcp.engine.lsf import (TempVar, literal, lsf_expr, lsf_quote,
-                                 parse_query, percent_comment_lines, split_args,
+                                 find_interactive_farfield_calls,
+                                 interactive_farfield_message, parse_query,
+                                 percent_comment_lines, split_args,
                                  strip_comments_and_strings)
 
 
@@ -148,3 +150,42 @@ def test_temp_var_cleared_even_on_error():
     except ValueError:
         pass
     assert len(fsp.evals) == 1 and fsp.evals[0].startswith('clear(')
+
+
+# ---------------------------------------------------------------------------
+# interactive far-field result guard
+# ---------------------------------------------------------------------------
+
+def test_detects_getresult_farfield_literal():
+    code = 'E2 = farfield3d("R", 1, 11, 11);\ngot = getresult("R", "farfield");'
+    hits = find_interactive_farfield_calls(code)
+    assert len(hits) == 1
+    assert 'getresult("R", "farfield")' in hits[0]
+    msg = interactive_farfield_message(code)
+    assert 'farfield3d' in msg and 'select' in msg.lower()
+
+
+def test_detects_whitespace_quotes_case_and_nesting():
+    for code in [
+            "getresult ( 'R' , 'farfield' )",
+            'getresult("R","FARFIELD")',
+            'write("out.txt", num2str(getresult("R", "farfield")));',
+            '?getresult("R","farfield");']:
+        hits = find_interactive_farfield_calls(code)
+        assert hits, code
+
+
+def test_farfield_guard_ignores_comments_strings_and_farfield3d():
+    assert find_interactive_farfield_calls('# getresult("R","farfield");') == []
+    assert find_interactive_farfield_calls(
+        'set("note", "getresult(\\"R\\", \\"farfield\\")");') == []
+    assert find_interactive_farfield_calls(
+        'E2 = farfield3d("R", 1, 11, 11);') == []
+    assert interactive_farfield_message('addrect();') is None
+    assert interactive_farfield_message('') is None
+
+
+def test_farfield_guard_does_not_guess_dynamic_names():
+    code = 'd = "far" + "field"; got = getresult("R", d);'
+    assert find_interactive_farfield_calls(code) == []
+    assert interactive_farfield_message(code) is None

@@ -19,6 +19,31 @@ from ..engine.errors import BridgeError
 from ..engine.lsf import lsf_quote
 
 
+_INTERACTIVE_RESULTS = frozenset(['farfield'])
+
+_INTERACTIVE_NOTE = (
+    'Interactive far-field result (not stored data). Listed but not probed or '
+    'fetched: use farfield3d(monitor, f_index, na, nb) in analysis mode; '
+    'f_index is the 1-based frequency index, not a wavelength or frequency value.')
+
+
+def _is_interactive_result(data):
+    """True for dataset names that only exist as interactive GUI analyses."""
+    return bool(data) and str(data).strip().lower() in _INTERACTIVE_RESULTS
+
+
+def _interactive_result_message(monitor, data):
+    return (
+        '"%s" is the interactive far-field result, not stored data. '
+        'getresult(monitor, "farfield") opens the far-field frequency-selection '
+        'path (the Select frequency window on a visible engine) and can block '
+        'this hidden engine. Compute the far field in script instead: '
+        'E2 = farfield3d(%s, f_index, na, nb); f_index is the 1-based frequency '
+        'index (not a wavelength or frequency value). See '
+        'reference_lookup(name="farfield3d").'
+        % (data, lsf_quote(monitor)))
+
+
 class ResultHandlers(BridgeBase):
     """Monitor result discovery and extraction."""
 
@@ -99,6 +124,11 @@ class ResultHandlers(BridgeBase):
             dataset = dataset.strip()
             if not dataset:
                 continue
+            if _is_interactive_result(dataset):
+                datasets_with_fields.append({
+                    'data': dataset, 'fields': [], 'field_count': 0,
+                    'interactive': True, 'note': _INTERACTIVE_NOTE})
+                continue
             try:
                 with self._temp_var('brrl') as var:
                     self._fsp.eval('%s = getresult(%s,%s);'
@@ -119,7 +149,10 @@ class ResultHandlers(BridgeBase):
 
         return {'monitor': name, 'monitor_requested': requested,
                 'datasets': datasets_with_fields,
-                'dataset_count': len(datasets_with_fields)}
+                'dataset_count': len(datasets_with_fields),
+                'interactive_datasets': [
+                    d['data'] for d in datasets_with_fields
+                    if d.get('interactive')]}
 
     def _monitors_with_results(self):
         """[{monitor, type, datasets}] for objects that actually have results.
@@ -147,8 +180,11 @@ class ResultHandlers(BridgeBase):
                 continue
             entry = {'monitor': obj_name, 'type': obj.get('type')}
             if datasets:
-                entry['datasets'] = [d.strip() for d in str(datasets).split('\n')
-                                     if d.strip()]
+                ds = [d.strip() for d in str(datasets).split('\n') if d.strip()]
+                entry['datasets'] = ds
+                interactive = [d for d in ds if _is_interactive_result(d)]
+                if interactive:
+                    entry['interactive_datasets'] = interactive
             monitors.append(entry)
 
         # Best-effort orphan detection: objects seen by an earlier traversal
@@ -170,6 +206,10 @@ class ResultHandlers(BridgeBase):
             try:
                 entry['datasets'] = [d.strip() for d in str(datasets).split('\n')
                                      if d.strip()]
+                interactive = [d for d in entry['datasets']
+                               if _is_interactive_result(d)]
+                if interactive:
+                    entry['interactive_datasets'] = interactive
             except Exception:
                 pass
             monitors.append(entry)
@@ -192,6 +232,8 @@ class ResultHandlers(BridgeBase):
             raise BridgeError('fields parameter is required. '
                               'Use result_list first to discover available fields.')
         cap = int(p.get('cap', 2000))
+        if data and _is_interactive_result(data):
+            raise BridgeError(_interactive_result_message(monitor, data))
 
         # The scratch variable is per-call and always cleared (an engine-global
         # name like the old 'brd' clobbered user variables and leaked on error).
@@ -241,6 +283,8 @@ class ResultHandlers(BridgeBase):
     def _cmd_result_save(self, p):
         self._require_project()
         monitor, data = p['monitor'], p.get('data', '')
+        if data and _is_interactive_result(data):
+            raise BridgeError(_interactive_result_message(monitor, data))
         out = p.get('output')
         if not out:
             safe_mon = re.sub(r'[^\w.-]+', '_', monitor).strip('_') or 'monitor'

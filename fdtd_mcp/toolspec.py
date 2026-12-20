@@ -411,7 +411,9 @@ SPECS = [
         '  model_script(name="my_struct", action="set", script_type="script", content="...")\n'
         '\n'
         'IMPORTANT: Always use this tool for scripts. '
-        'Do NOT use execute(\'set("setup script",...)\').'
+        'Do NOT use execute(\'set("setup script",...)\').\n'
+        'Script content calling getresult(monitor,"farfield") is refused\n'
+        '(interactive GUI far-field path); use farfield3d(monitor, f_index, na, nb).'
         ),
         schema={'type':'object','properties':{
         'name':{'type':'string','description':'Object name, default "::model"'},
@@ -752,7 +754,12 @@ SPECS = [
         '\n'
         'Pass result_has(monitor=...) afterwards, or before, to check whether a\n'
         'monitor has results at all. Call this BEFORE result_get to discover the\n'
-        'field names available.'
+        'field names available.\n'
+        '\n'
+        'Interactive far-field results (dataset "farfield") are listed with\n'
+        'interactive=true and are NOT probed; compute them in script with\n'
+        'E2 = farfield3d(monitor, f_index, na, nb), f_index being the 1-based\n'
+        'frequency index (not a wavelength or frequency value).'
         ),
         schema={'type':'object','properties':{
         'monitor':{'type':'string','description':'Monitor/object name (default "FDTD")'},
@@ -777,7 +784,12 @@ SPECS = [
         '  result_get(monitor="::model", data="g_lum", fields=["lambda","T"])\n'
         '\n'
         'Arrays are capped per-field at cap (default 2000) -- '
-        'use result_save for full .mat export.'
+        'use result_save for full .mat export.\n'
+        '\n'
+        'Dataset "farfield" is the interactive GUI far-field result and is\n'
+        'refused (getresult(monitor,"farfield") opens the frequency-selection\n'
+        'dialog). Use execute with code "E2 = farfield3d(monitor, f_index, na, nb);"\n'
+        'instead; f_index is the 1-based frequency index.'
         ),
         schema={'type':'object','properties':{
         'monitor':{'type':'string'},
@@ -797,7 +809,10 @@ SPECS = [
         '\n'
         'Examples:\n'
         '  result_save(monitor="DFT", data="E")\n'
-        '  result_save(monitor="DFT", data="E", output="C:/data/fields.mat")'
+        '  result_save(monitor="DFT", data="E", output="C:/data/fields.mat")\n'
+        '\n'
+        'Dataset "farfield" is the interactive GUI far-field result and is\n'
+        'refused; use execute with farfield3d(monitor, f_index, na, nb) instead.'
         ),
         schema={'type':'object','properties':{
         'monitor':{'type':'string'},'data':{'type':'string'},
@@ -861,9 +876,15 @@ SPECS = [
         '  - Editing scripts       -> use model_script tool instead\n'
         '  - Setting material props -> use material_set tool instead\n'
         '  - Opening/saving files  -> use session_open/session_save tools instead\n'
+        '  - getresult(monitor,"farfield") -> refused (interactive GUI far-field\n'
+        '                    path; opens the Select frequency window on a visible\n'
+        '                    engine); use farfield3d(monitor, f_index, na, nb)\n'
         '\n'
         'OK for execute:\n'
-        '  - Material file import:  execute(\'importnk("C:/path/to/file.txt")\')'
+        '  - Material file import:  execute(\'importnk("C:/path/to/file.txt")\')\n'
+        '  - Far-field projection:  E2 = farfield3d("monitor", f_index, na, nb);\n'
+        '                    f_index is the 1-based frequency index; the monitor\n'
+        '                    must record E and H'
         ),
         schema={'type':'object','properties':{
         'code':{'type':'string','description':'LSF script code (multi-line supported)'},
@@ -882,7 +903,10 @@ SPECS = [
         '\n'
         'The engine does not return the script\'s stdout to lumapi. To capture\n'
         'values, write them to a file from the script (write("out.txt", ...))\n'
-        'or use execute(capture=true) for ?query lines.'
+        'or use execute(capture=true) for ?query lines.\n'
+        '\n'
+        'A script calling getresult(monitor,"farfield") is refused (interactive\n'
+        'GUI far-field path); call farfield3d(monitor, f_index, na, nb) instead.'
         ),
         schema={'type':'object','properties':{
         'path':{'type':'string'},

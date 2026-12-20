@@ -688,6 +688,46 @@ def test_result_save_without_output(bs):
     assert r['result']['file'].endswith('.mat')
 
 
+def test_result_list_skips_interactive_farfield(bs):
+    bs.fresh()
+    bs.send('model_add', {'type': 'dft_monitor', 'name': 'DFT'})
+    bs.send('run', {})
+    r = bs.send('result_list', {'monitor': 'DFT'})
+    res = r['result']
+    assert 'farfield' in res['interactive_datasets']
+    ff = [d for d in res['datasets'] if d['data'] == 'farfield']
+    assert len(ff) == 1
+    assert ff[0]['interactive'] is True
+    assert ff[0]['fields'] == []
+    assert 'error' not in ff[0]
+    # Ordinary datasets are still probed.
+    e_ds = [d for d in res['datasets'] if d['data'] == 'E']
+    assert e_ds and 'Ex' in e_ds[0]['fields']
+    assert 'interactive_datasets' in [
+        m for m in bs.send('result_list', {'all': True})['result']['monitors']
+        if m['monitor'] == 'DFT'][0]
+
+
+def test_result_get_refuses_interactive_farfield(bs):
+    bs.fresh()
+    bs.send('model_add', {'type': 'dft_monitor', 'name': 'DFT'})
+    bs.send('run', {})
+    r = bs.send('result_get', {'monitor': 'DFT', 'data': 'farfield',
+                               'fields': ['E2']})
+    assert 'error' in r and 'farfield3d' in r['error']['message']
+    # Case/whitespace normalization.
+    r = bs.send('result_get', {'monitor': 'DFT', 'data': ' FARFIELD ',
+                               'fields': ['E2']})
+    assert 'error' in r and 'farfield3d' in r['error']['message']
+    r = bs.send('result_save', {'monitor': 'DFT', 'data': 'farfield',
+                                'output': ''})
+    assert 'error' in r and 'farfield3d' in r['error']['message']
+    # Normal result access still works.
+    r = bs.send('result_get', {'monitor': 'DFT', 'data': 'T',
+                               'fields': ['T']})
+    assert r['result']['status'] == 'ok'
+
+
 # ---------------------------------------------------------------------------
 # engine module: execute / execute_file
 # ---------------------------------------------------------------------------
@@ -733,6 +773,40 @@ def test_execute_file(bs, tmp_path):
     assert r['result']['status'] == 'ok'
     r = bs.send('execute_file', {'path': str(tmp_path / 'missing.lsf')})
     assert 'error' in r
+
+
+def test_execute_refuses_getresult_farfield(bs):
+    bs.fresh()
+    r = bs.send('execute', {'code': 'got = getresult("DFT", "farfield");'})
+    assert 'error' in r
+    msg = r['error']['message']
+    assert 'Refused' in msg and 'farfield3d' in msg
+    for code, capture in [('?getresult("DFT","farfield")', False),
+                          ('?getresult("DFT","farfield");', True)]:
+        r = bs.send('execute', {'code': code, 'capture': capture})
+        assert 'error' in r and 'farfield3d' in r['error']['message']
+    r = bs.send('execute', {'code': 'addrect();'})
+    assert r['result']['status'] == 'ok'
+
+
+def test_execute_file_refuses_getresult_farfield(bs, tmp_path):
+    bs.fresh()
+    p = tmp_path / 'hazard.lsf'
+    p.write_text('got = getresult("DFT", "farfield");\n', encoding='utf-8')
+    r = bs.send('execute_file', {'path': str(p)})
+    assert 'error' in r and 'farfield3d' in r['error']['message']
+
+
+def test_model_script_set_refuses_getresult_farfield(bs):
+    bs.fresh()
+    r = bs.send('model_script', {
+        'name': '::model', 'action': 'set', 'script_type': 'setup',
+        'content': 'got = getresult("DFT", "farfield");'})
+    assert 'error' in r and 'farfield3d' in r['error']['message']
+    r = bs.send('model_script', {
+        'name': '::model', 'action': 'set', 'script_type': 'setup',
+        'content': 'adduserprop("gap", 2, 200e-9);'})
+    assert r['result']['status'] == 'ok'
 
 
 # ---------------------------------------------------------------------------
@@ -783,6 +857,33 @@ def test_ref_no_args():
 def test_ref_via_call_tool():
     r = asyncio.run(srv.call_tool('reference_lookup', {'name': 'getresult'}))
     assert r['result']['function'] == 'getresult'
+
+
+def test_ref_farfield_entries_updated():
+    e = srv._handle_lumapi_ref({'name': 'farfield3d'})['result']['entry']
+    assert 'farfield3d(' in e['signature']
+    assert 'PENDING' not in e['signature']
+    assert 'frequency INDEX' in e['valid_args']['f']
+    assert '|E|^2' in e['returns']
+    assert any('getresult' in p and 'farfield' in p
+               for p in e['common_pitfalls'])
+    ff = srv._handle_lumapi_ref({'name': 'farfield'})['result']['entry']
+    assert 'NOT AVAILABLE' in ff['signature']
+    assert any('farfield3d' in p for p in ff['common_pitfalls'])
+    for name in ('farfieldvector3d', 'farfield3dintegrate', 'farfieldspherical',
+                 'farfieldux', 'farfielduy', 'farfieldexact3d', 'farfieldexact',
+                 'farfield2d', 'farfieldvector2d', 'farfieldangle',
+                 'farfield2dintegrate', 'farfieldexact2d', 'farfieldfilter',
+                 'farfieldsettings', 'farfieldpolar3d'):
+        r = srv._handle_lumapi_ref({'name': name})
+        assert 'entry' in r['result'], name
+
+
+def test_ref_has_no_pending_signatures():
+    for name, entry in srv._LUMAPI_REF.items():
+        if name == 'meta':
+            continue
+        assert 'PENDING' not in (entry.get('signature') or ''), name
 
 
 # ---------------------------------------------------------------------------
@@ -899,6 +1000,28 @@ def test_scan_flags_unknown():
 def test_scan_empty():
     assert srv._scan_script_for_unknown_funcs('') == []
     assert srv._scan_script_for_unknown_funcs(None) == []
+
+
+def test_scan_recognizes_farfield_family():
+    for call in (
+            'farfield3d("R", 1, 11, 11)',
+            'farfieldux("R", 1, 11, 11)',
+            'farfielduy("R", 1, 11, 11)',
+            'farfieldvector3d("R", 1, 11, 11)',
+            'farfield3dintegrate(E2, ux, uy)',
+            'farfieldspherical(E2, ux, uy, theta, phi)',
+            'farfieldexact3d("R", x, y, z, opt)',
+            'farfieldfilter(0.2)',
+            'farfieldsettings("far field filter", 0)',
+            'farfield2d("R", 1, 101)',
+            'farfieldpolar2d("R", 1, 101)',
+            'farfieldpolar3d("R", 1, 11, 11)',
+            'farfieldvector2d("R", 1, 11)',
+            'farfieldangle("R", 1, 11)',
+            'farfield2dintegrate(E2, theta)',
+            'farfieldexact2d("R", x, y)',
+            'farfieldexact("R", x, y, z)'):
+        assert srv._scan_script_for_unknown_funcs(call) == [], call
 
 
 # ---------------------------------------------------------------------------

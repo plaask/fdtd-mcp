@@ -16,7 +16,8 @@ from ..engine.capabilities import (DEAD_COMMANDS, OBJECT_TYPES,
 from ..engine.constants import ERR_MSG as _ERR_MSG
 from ..engine.constants import RUN_COMMAND as _RUN_RE
 from ..engine.errors import BridgeError
-from ..engine.lsf import lsf_quote, parse_query, strip_comments_and_strings
+from ..engine.lsf import (interactive_farfield_message, lsf_quote, parse_query,
+                          strip_comments_and_strings)
 
 # `set("setup script", ...)` in any spacing/quoting — script editing has its own
 # tool. Normalising whitespace first closes the `set ("analysis script", ...)`
@@ -82,6 +83,10 @@ class EngineHandlers(BridgeBase):
             raise BridgeError(
                 'Do NOT use execute() to set scripts. '
                 'Use model_script(action="set", ...) instead.')
+
+        msg = interactive_farfield_message(code)
+        if msg:
+            raise BridgeError(msg)
 
         if p.get('capture'):
             return self._execute_capture(code)
@@ -191,13 +196,29 @@ class EngineHandlers(BridgeBase):
     def _cmd_execute_file(self, p):
         """Run a .lsf script file, starting from the model root scope."""
         self._require_project()
+        path = p['path']
+        text = None
+        try:
+            for enc in ('utf-8', 'gbk', 'gb18030'):
+                try:
+                    with open(path, 'r', encoding=enc) as f:
+                        text = f.read()
+                    break
+                except (UnicodeDecodeError, LookupError):
+                    continue
+        except (IOError, OSError):
+            text = None
+        if text is not None:
+            msg = interactive_farfield_message(text)
+            if msg:
+                raise BridgeError(msg)
         self._ensure_project_saved()  # the file may contain a run/runsweep command
         self._reset_to_model_root()
         try:
-            self._fsp.feval(p['path'])
+            self._fsp.feval(path)
         except Exception as e:
             raise BridgeError('execute_file failed: %s' % str(e)[:_ERR_MSG])
-        return {'status': 'ok', 'path': p['path']}
+        return {'status': 'ok', 'path': path}
 
     def _cmd_engine_status(self, p):
         """Diagnostics: which code answered, what the engine is holding.
